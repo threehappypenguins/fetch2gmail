@@ -40,6 +40,7 @@ def test_run_once_returns_error_on_incomplete_gmail_delivery(tmp_path, monkeypat
     mock_imap.search_uids.return_value = [5]
     mock_imap.fetch_uid.return_value = msg
     mock_imap.find_junk_mailbox.return_value = None
+    mock_imap.find_junk_mailboxes.return_value = []
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
 

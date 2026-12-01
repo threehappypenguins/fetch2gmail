@@ -107,6 +107,37 @@ def _name_matches_common_junk(mailbox: str, delimiter: str | None) -> bool:
     return leaf in COMMON_JUNK_NAMES
 
 
+def list_junk_candidates(
+    folders: Iterable[tuple[Any, Any, Any]],
+) -> list[str]:
+    """
+    Candidate junk/spam mailboxes from LIST, highest priority first.
+
+    All SPECIAL-USE \\Junk folders (LIST order), then common-name matches not
+    already included. Callers may probe MESSAGE counts to skip empty aliases.
+    """
+    special: list[str] = []
+    by_name: list[str] = []
+    seen: set[str] = set()
+    for flags, delim, name in folders:
+        mailbox = _decode_imap_str(name).strip().strip('"')
+        if not mailbox:
+            continue
+        delim_s = _decode_imap_str(delim).strip().strip('"') if delim is not None else None
+        if delim_s and delim_s.upper() == "NIL":
+            delim_s = None
+        key = mailbox
+        if key in seen:
+            continue
+        if flags_include_junk(flags):
+            special.append(mailbox)
+            seen.add(key)
+        elif _name_matches_common_junk(mailbox, delim_s):
+            by_name.append(mailbox)
+            seen.add(key)
+    return special + by_name
+
+
 def resolve_junk_mailbox(
     folders: Iterable[tuple[Any, Any, Any]],
     *,
@@ -120,24 +151,38 @@ def resolve_junk_mailbox(
     """
     if override is not None and str(override).strip():
         return str(override).strip()
+    candidates = list_junk_candidates(folders)
+    return candidates[0] if candidates else None
 
-    by_special: str | None = None
-    by_name: str | None = None
-    for flags, delim, name in folders:
-        mailbox = _decode_imap_str(name).strip().strip('"')
-        if not mailbox:
-            continue
-        delim_s = _decode_imap_str(delim).strip().strip('"') if delim is not None else None
-        if delim_s and delim_s.upper() == "NIL":
-            delim_s = None
-        if by_special is None and flags_include_junk(flags):
-            by_special = mailbox
-            # Prefer SPECIAL-USE over name matches; keep scanning only if we want
-            # the first \\Junk — stop once found.
-            break
-        if by_name is None and _name_matches_common_junk(mailbox, delim_s):
-            by_name = mailbox
-    return by_special or by_name
+
+def _status_message_count(
+    conn: imaplib.IMAP4,
+    mailbox: str,
+    *,
+    utf8: bool = False,
+) -> int | None:
+    """Return STATUS MESSAGES for mailbox, or None if STATUS is unavailable."""
+    from .imap_client import quote_mailbox
+
+    try:
+        status, data = conn.status(quote_mailbox(mailbox, utf8=utf8), "(MESSAGES)")
+    except Exception:  # noqa: BLE001
+        return None
+    if status != "OK" or not data or not data[0]:
+        return None
+    raw = data[0]
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    # e.g. '"Junk E-mail" (MESSAGES 12)' or 'Junk (MESSAGES 0)'
+    marker = "MESSAGES"
+    upper = text.upper()
+    idx = upper.find(marker)
+    if idx < 0:
+        return None
+    rest = text[idx + len(marker) :].strip(" ()\t\r\n")
+    try:
+        return int(rest.split()[0].strip("()"))
+    except (ValueError, IndexError):
+        return None
 
 
 def parse_imaplib_list_response(
@@ -213,19 +258,22 @@ def mailbox_name_exists(
     return False
 
 
-def find_junk_mailbox(
+def find_junk_mailboxes(
     conn: imaplib.IMAP4,
     *,
     override: str | None = None,
     utf8: bool = False,
-) -> str | None:
+) -> list[str]:
     """
-    Resolve junk mailbox on a logged-in IMAP connection.
+    Resolve junk/spam mailbox names to drain on a logged-in IMAP connection.
 
-    When *override* is set, LIST and return it only if that mailbox exists.
-    Otherwise LIST + SPECIAL-USE / common-name resolve.
+    When *override* is set, LIST and return that mailbox alone if it exists.
+    Otherwise return every SPECIAL-USE \\Junk / common-name candidate. Some ISPs
+    (e.g. Eastlink) expose an empty ``Junk E-mail`` (\\Junk) while new spam lands
+    in ``Spam`` — draining only the first candidate would miss mail after the
+    non-empty folder is emptied.
 
-    LIST failures raise (do not return None) so callers can distinguish
+    LIST failures raise (do not return []) so callers can distinguish
     "folder missing" from "could not list folders".
     """
     from .folder_policy import same_mailbox
@@ -234,11 +282,52 @@ def find_junk_mailbox(
     if override is not None and str(override).strip():
         name = str(override).strip()
         if mailbox_name_exists(folders, name):
-            # Return the server's exact name (INBOX may differ only by case).
             for _flags, _delim, folder_name in folders:
                 folder = str(folder_name).strip().strip('"')
                 if same_mailbox(folder, name):
-                    return folder
-            return name
+                    return [folder]
+            return [name]
+        return []
+    return list_junk_candidates(folders)
+
+
+def find_junk_mailbox(
+    conn: imaplib.IMAP4,
+    *,
+    override: str | None = None,
+    utf8: bool = False,
+) -> str | None:
+    """
+    Resolve a single junk mailbox (UI / verify). Prefers a non-empty candidate.
+
+    Drain paths should use :func:`find_junk_mailboxes` so every junk-like folder
+    is checked each cycle.
+    """
+    candidates = find_junk_mailboxes(conn, override=override, utf8=utf8)
+    if not candidates:
         return None
-    return resolve_junk_mailbox(folders, override=None)
+    if override is not None and str(override).strip():
+        return candidates[0]
+
+    first_empty: str | None = None
+    status_failed = True
+    for name in candidates:
+        count = _status_message_count(conn, name, utf8=utf8)
+        if count is None:
+            continue
+        status_failed = False
+        if count > 0:
+            if first_empty is not None:
+                logger.info(
+                    "ISP junk auto-detect: %r has 0 messages; using %r (%s messages)",
+                    first_empty,
+                    name,
+                    count,
+                )
+            return name
+        if first_empty is None:
+            first_empty = name
+
+    if status_failed:
+        return candidates[0]
+    return candidates[0]

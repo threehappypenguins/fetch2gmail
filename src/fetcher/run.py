@@ -682,6 +682,16 @@ def _process_mailbox(
         result.fatal = True
         return result, gmail_contexts
 
+    if not uids:
+        logger.info(
+            "%smailbox=%s: no UIDs to process (last_uid=%s uidvalidity=%s) [%s]",
+            (prefix + " ") if prefix else "",
+            mailbox,
+            last_uid,
+            result.uid_validity,
+            account_id,
+        )
+
     for uid in uids:
         try:
             msg = imap.fetch_uid(uid, result.uid_validity)
@@ -1118,10 +1128,10 @@ def _drain_extra_and_junk(
                     break
 
     if check_spam_folder and not run_error:
-        junk: str | None = None
+        junk_folders: list[str] = []
         junk_list_error: str | None = None
         try:
-            junk = imap.find_junk_mailbox(override=spam_mailbox_override)
+            junk_folders = imap.find_junk_mailboxes(override=spam_mailbox_override)
         except Exception as e:  # noqa: BLE001
             label = (
                 spam_mailbox_override.strip()
@@ -1134,7 +1144,7 @@ def _drain_extra_and_junk(
         if junk_list_error:
             warning = _join_warning(warning, junk_list_error)
             logger.warning("%s [%s]", junk_list_error, account_id)
-        elif not junk:
+        elif not junk_folders:
             missing = (
                 spam_folder_override_missing_msg(spam_mailbox_override)
                 if spam_mailbox_override
@@ -1142,53 +1152,60 @@ def _drain_extra_and_junk(
             )
             warning = _join_warning(warning, missing)
             logger.warning("%s [%s]", missing, account_id)
-        elif mailbox_identity(junk) in drained:
-            logger.info(
-                "Junk folder %r already drained or a move destination [%s]; "
-                "skipping",
-                junk,
-                account_id,
-            )
         else:
             junk_policy = resolve_junk_policy(imap_cfg)
-            logger.info("Draining ISP junk folder %r → Gmail Spam [%s]", junk, account_id)
-            spam_res, gmail_contexts = _process_mailbox(
-                imap=imap,
-                mailbox=junk,
-                state=state,
-                account_id=account_id,
-                gmail_accounts=gmail_accounts,
-                config_dir=config_dir,
-                gmail_contexts=gmail_contexts,
-                delete_after_import=delete_after_import,
-                never_mark_spam=junk_policy.never_mark_spam,
-                since_date=since_date,
-                dry_run=dry_run,
-                only_new=only_new,
-                deliver_as_spam=True,
-                log_prefix="Spam" if only_new else "Copy-all spam",
-                process_for_calendar=junk_policy.process_for_calendar,
-                failed_mailbox=junk_policy.failed_mailbox,
-                archive_mailbox=junk_policy.archive_mailbox,
-                label_cache=label_cache,
-            )
-            imported += spam_res.imported
-            skipped += spam_res.skipped_duplicate
-            deleted += spam_res.deleted
-            if spam_res.error:
-                if spam_res.fatal:
-                    warning = _join_warning(
-                        warning,
-                        f"ISP junk folder {junk!r} could not be read: {spam_res.error}",
-                    )
-                    logger.warning(
-                        "Spam folder drain failed [%s] mailbox=%s: %s",
-                        account_id,
+            for junk in junk_folders:
+                if run_error:
+                    break
+                if mailbox_identity(junk) in drained:
+                    logger.info(
+                        "Junk folder %r already drained or a move destination [%s]; "
+                        "skipping",
                         junk,
-                        spam_res.error,
+                        account_id,
                     )
-                else:
-                    run_error = spam_res.error
+                    continue
+                logger.info(
+                    "Draining ISP junk folder %r → Gmail Spam [%s]", junk, account_id
+                )
+                spam_res, gmail_contexts = _process_mailbox(
+                    imap=imap,
+                    mailbox=junk,
+                    state=state,
+                    account_id=account_id,
+                    gmail_accounts=gmail_accounts,
+                    config_dir=config_dir,
+                    gmail_contexts=gmail_contexts,
+                    delete_after_import=delete_after_import,
+                    never_mark_spam=junk_policy.never_mark_spam,
+                    since_date=since_date,
+                    dry_run=dry_run,
+                    only_new=only_new,
+                    deliver_as_spam=True,
+                    log_prefix="Spam" if only_new else "Copy-all spam",
+                    process_for_calendar=junk_policy.process_for_calendar,
+                    failed_mailbox=junk_policy.failed_mailbox,
+                    archive_mailbox=junk_policy.archive_mailbox,
+                    label_cache=label_cache,
+                )
+                imported += spam_res.imported
+                skipped += spam_res.skipped_duplicate
+                deleted += spam_res.deleted
+                drained.add(mailbox_identity(junk))
+                if spam_res.error:
+                    if spam_res.fatal:
+                        warning = _join_warning(
+                            warning,
+                            f"ISP junk folder {junk!r} could not be read: {spam_res.error}",
+                        )
+                        logger.warning(
+                            "Spam folder drain failed [%s] mailbox=%s: %s",
+                            account_id,
+                            junk,
+                            spam_res.error,
+                        )
+                    else:
+                        run_error = spam_res.error
 
     return imported, skipped, deleted, run_error, warning, gmail_contexts
 

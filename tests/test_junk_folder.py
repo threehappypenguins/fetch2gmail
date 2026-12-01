@@ -9,6 +9,7 @@ import pytest
 
 from fetcher.junk_folder import (
     find_junk_mailbox,
+    list_junk_candidates,
     mailbox_name_exists,
     parse_imaplib_list_response,
     resolve_junk_mailbox,
@@ -94,6 +95,48 @@ def test_find_junk_mailbox_propagates_list_failure():
     ):
         with pytest.raises(imaplib.IMAP4.error, match="LIST failed"):
             find_junk_mailbox(conn, override="Junk")
+
+
+def test_list_junk_candidates_orders_special_then_names():
+    folders = [
+        ([], "/", "INBOX"),
+        ([], "/", "Spam"),
+        (["\\Junk"], "/", "Junk E-mail"),
+        ([], "/", "Bulk"),
+    ]
+    assert list_junk_candidates(folders) == ["Junk E-mail", "Spam", "Bulk"]
+
+
+def test_find_junk_prefers_non_empty_candidate_over_empty_special_use():
+    conn = MagicMock()
+    folders = [
+        ([], "/", "INBOX"),
+        (["\\Junk"], "/", "Junk E-mail"),
+        ([], "/", "Spam"),
+    ]
+
+    def _status(mailbox_token, _items):
+        # quote_mailbox wraps names with spaces.
+        if "Spam" in str(mailbox_token):
+            return ("OK", [b"Spam (MESSAGES 3)"])
+        return ("OK", [b'"Junk E-mail" (MESSAGES 0)'])
+
+    conn.status.side_effect = _status
+    with patch("fetcher.junk_folder.list_mailboxes", return_value=folders):
+        assert find_junk_mailbox(conn) == "Spam"
+
+
+def test_find_junk_mailboxes_returns_all_candidates():
+    from fetcher.junk_folder import find_junk_mailboxes
+
+    conn = MagicMock()
+    folders = [
+        ([], "/", "INBOX"),
+        (["\\Junk"], "/", "Junk E-mail"),
+        ([], "/", "Spam"),
+    ]
+    with patch("fetcher.junk_folder.list_mailboxes", return_value=folders):
+        assert find_junk_mailboxes(conn) == ["Junk E-mail", "Spam"]
 
 
 def test_parse_unescapes_quoted_mailbox_name():

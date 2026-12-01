@@ -9,7 +9,7 @@ from googleapiclient.errors import HttpError
 
 from fetcher.gmail_client import is_permanent_gmail_rejection
 from fetcher.imap_client import FetchedMessage, ImapImportSession
-from fetcher.run import _DeliverResult, _process_mailbox, run_once
+from fetcher.run import _DeliverResult, _MailboxProcessResult, _process_mailbox, run_once
 from fetcher.web_ui import _verify_configured_mailboxes
 
 
@@ -81,6 +81,7 @@ def test_run_once_skips_extra_folder_that_matches_primary_and_does_not_drain_jun
     mock_imap.get_uid_validity.return_value = 1
     mock_imap.search_uids.return_value = []
     mock_imap.find_junk_mailbox.return_value = "INBOX"
+    mock_imap.find_junk_mailboxes.return_value = ["INBOX"]
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
     with (
@@ -93,6 +94,43 @@ def test_run_once_skips_extra_folder_that_matches_primary_and_does_not_drain_jun
     mock_imap.select_mailbox.assert_called_with("INBOX")
 
 
+def test_junk_drain_honors_account_delete_after_import(tmp_path):
+    """Junk follows the account leave-copy / delete setting like other folders."""
+    cfg = _write_cfg(
+        tmp_path,
+        _account(delete_after_import=False, check_spam_folder=True, spam_mailbox="Junk"),
+    )
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.find_junk_mailbox.return_value = "Junk"
+    mock_imap.find_junk_mailboxes.return_value = ["Junk"]
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    calls: list[dict] = []
+
+    def _capture_process_mailbox(**kwargs):
+        calls.append(kwargs)
+        return (
+            _MailboxProcessResult(uid_validity=1),
+            kwargs.get("gmail_contexts") or [],
+        )
+
+    with (
+        patch("fetcher.run.ImapImportSession", return_value=mock_imap),
+        patch("fetcher.run._process_mailbox", side_effect=_capture_process_mailbox),
+    ):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    assert len(calls) == 2
+    primary, junk = calls
+    assert primary["delete_after_import"] is False
+    assert junk["mailbox"] == "Junk"
+    assert junk["delete_after_import"] is False
+    assert junk["only_new"] is True
+    assert junk["deliver_as_spam"] is True
+
+
 def test_run_once_drains_extra_then_junk(tmp_path):
     cfg = _write_cfg(
         tmp_path,
@@ -103,6 +141,7 @@ def test_run_once_drains_extra_then_junk(tmp_path):
     mock_imap.search_uids.return_value = []
     mock_imap.mailbox_exists.return_value = True
     mock_imap.find_junk_mailbox.return_value = "Junk"
+    mock_imap.find_junk_mailboxes.return_value = ["Junk"]
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
     with patch("fetcher.run.ImapImportSession", return_value=mock_imap):
@@ -112,6 +151,25 @@ def test_run_once_drains_extra_then_junk(tmp_path):
         "INBOX",
         "Sent",
         "Junk",
+    ]
+
+
+def test_run_once_drains_all_junk_candidates(tmp_path):
+    """Empty \\Junk aliases must not hide a sibling Spam folder on later polls."""
+    cfg = _write_cfg(tmp_path, _account(check_spam_folder=True))
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.find_junk_mailboxes.return_value = ["Junk E-mail", "Spam"]
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    with patch("fetcher.run.ImapImportSession", return_value=mock_imap):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    assert [c.args[0] for c in mock_imap.select_mailbox.call_args_list] == [
+        "INBOX",
+        "Junk E-mail",
+        "Spam",
     ]
 
 
@@ -161,6 +219,7 @@ def test_run_once_skips_junk_when_it_is_an_archive_destination(tmp_path):
     mock_imap.search_uids.return_value = []
     mock_imap.mailbox_exists.return_value = True
     mock_imap.find_junk_mailbox.return_value = "Junk"
+    mock_imap.find_junk_mailboxes.return_value = ["Junk"]
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
     with patch("fetcher.run.ImapImportSession", return_value=mock_imap):
@@ -181,6 +240,7 @@ def test_junk_fatal_error_warns_could_not_be_read_not_missing(tmp_path):
     mock_imap.get_uid_validity.side_effect = [1, Exception("IMAP SELECT failed")]
     mock_imap.search_uids.return_value = []
     mock_imap.find_junk_mailbox.return_value = "Junk"
+    mock_imap.find_junk_mailboxes.return_value = ["Junk"]
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
     with patch("fetcher.run.ImapImportSession", return_value=mock_imap):
@@ -201,6 +261,7 @@ def test_junk_list_failure_warns_could_not_be_read_not_missing(tmp_path):
     mock_imap.get_uid_validity.return_value = 1
     mock_imap.search_uids.return_value = []
     mock_imap.find_junk_mailbox.side_effect = Exception("LIST failed: NO")
+    mock_imap.find_junk_mailboxes.side_effect = Exception("LIST failed: NO")
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
     with patch("fetcher.run.ImapImportSession", return_value=mock_imap):

@@ -346,16 +346,39 @@ class ImapImportSession:
         self.mailbox = mailbox
         self._readonly = None
 
-    def _select(self, readonly: bool) -> None:
+    def _select(self, readonly: bool) -> int | None:
+        """
+        SELECT/EXAMINE the current mailbox.
+
+        Returns EXISTS count from the select response when parseable.
+        """
         conn = self._require_conn()
         if self._readonly is readonly:
-            return
-        conn.select(self._wire_mailbox(self.mailbox), readonly=readonly)
+            return None
+        typ, data = conn.select(self._wire_mailbox(self.mailbox), readonly=readonly)
         self._readonly = readonly
+        if typ != "OK":
+            raise imaplib.IMAP4.error(
+                f"SELECT {self.mailbox!r} failed: {typ}"
+            )
+        if data and data[0] is not None:
+            raw = data[0]
+            text = raw.decode("ascii", errors="replace") if isinstance(raw, bytes) else str(raw)
+            try:
+                return int(text.strip())
+            except ValueError:
+                return None
+        return None
 
     def find_junk_mailbox(self, override: str | None = None) -> str | None:
-        """Resolve ISP junk/spam folder via override or LIST (SPECIAL-USE / name)."""
+        """Resolve one ISP junk/spam folder (UI); prefers a non-empty candidate."""
         from .junk_folder import find_junk_mailbox as _find
+
+        return _find(self._require_conn(), override=override, utf8=self._utf8)
+
+    def find_junk_mailboxes(self, override: str | None = None) -> list[str]:
+        """Resolve all ISP junk/spam folder candidates to drain this cycle."""
+        from .junk_folder import find_junk_mailboxes as _find
 
         return _find(self._require_conn(), override=override, utf8=self._utf8)
 
@@ -370,20 +393,51 @@ class ImapImportSession:
         since: str | datetime.date | None = None,
     ) -> list[int]:
         """SELECT readonly, SEARCH, return sorted UIDs."""
-        self._select(readonly=True)
+        exists = self._select(readonly=True)
         conn = self._require_conn()
         criteria_parts: list[str] = []
         if last_processed_uid is not None:
             criteria_parts.append(f"UID {last_processed_uid + 1}:*")
         else:
-            criteria_parts.append("UID 1:*")
+            # Prefer ALL when scanning the whole mailbox — some servers mishandle
+            # ``UID 1:*`` (especially on oddly named junk folders).
+            criteria_parts.append("ALL")
         if since is not None:
             criteria_parts.append(f"SINCE {_format_imap_date(since)}")
-        _, data = conn.uid("SEARCH", None, " ".join(criteria_parts))
-        if not data or not data[0]:
-            return []
-        uids = [int(x) for x in data[0].split()]
-        uids.sort()
+        criteria = " ".join(criteria_parts)
+        _, data = conn.uid("SEARCH", None, criteria)
+        uids: list[int] = []
+        if data and data[0]:
+            uids = [int(x) for x in data[0].split()]
+            uids.sort()
+        # If EXISTS says mail is present but the UID-range search returned nothing,
+        # retry with ALL (watermark path only).
+        if (
+            not uids
+            and last_processed_uid is not None
+            and exists is not None
+            and exists > 0
+            and since is None
+        ):
+            logger.warning(
+                "UID SEARCH %r returned no UIDs but SELECT EXISTS=%s for %r; "
+                "retrying with ALL",
+                criteria,
+                exists,
+                self.mailbox,
+            )
+            _, data = conn.uid("SEARCH", None, "ALL")
+            if data and data[0]:
+                uids = [int(x) for x in data[0].split()]
+                uids.sort()
+            uids = [u for u in uids if u > last_processed_uid]
+        elif not uids and exists is not None and exists > 0:
+            logger.warning(
+                "UID SEARCH %r returned no UIDs but SELECT EXISTS=%s for %r",
+                criteria,
+                exists,
+                self.mailbox,
+            )
         return uids
 
     def fetch_uid(self, uid: int, uid_validity: int) -> FetchedMessage | None:
