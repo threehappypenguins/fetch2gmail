@@ -473,29 +473,93 @@ class ImapImportSession:
                 return cls._parse_uid_set(m.group(3))
         return []
 
-    def _uid_expunge(self, uid: int) -> None:
-        """Remove one \\Deleted UID without expunging unrelated messages."""
+    def _search_deleted_uids(self) -> list[int]:
+        """Return UIDs currently marked \\Deleted in the selected mailbox."""
         conn = self._require_conn()
-        if self._server_supports_uidplus():
-            status, _data = conn.uid("EXPUNGE", str(uid))
-            if status != "OK":
-                raise imaplib.IMAP4.error(f"UID EXPUNGE of uid {uid} failed: {status}")
-            return
-        # No UIDPLUS: only safe to EXPUNGE when this UID is the sole \\Deleted.
         status, data = conn.uid("SEARCH", None, "DELETED")
         if status != "OK":
             raise imaplib.IMAP4.error(f"SEARCH DELETED failed: {status}")
-        deleted: list[int] = []
-        if data and data[0]:
-            deleted = [int(x) for x in data[0].split()]
+        if not data or not data[0]:
+            return []
+        return [int(x) for x in data[0].split()]
+
+    def _clear_deleted_flag(self, uid: int) -> None:
+        """Best-effort clear \\Deleted so a failed expunge does not leave a latent delete."""
+        conn = self._require_conn()
+        try:
+            status, _data = conn.uid("STORE", str(uid), "-FLAGS", "\\Deleted")
+            if status != "OK":
+                logger.warning(
+                    "Could not clear \\Deleted on uid %s after failed expunge: %s",
+                    uid,
+                    status,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Could not clear \\Deleted on uid %s after failed expunge: %s",
+                uid,
+                e,
+            )
+
+    def _uid_expunge(self, uid: int) -> None:
+        """
+        Remove one already-\\Deleted UID without expunging unrelated messages.
+
+        On non-UIDPLUS servers, if other \\Deleted messages are present (or EXPUNGE
+        fails), clear \\Deleted on this uid before raising so a later mailbox
+        EXPUNGE/logout cannot silently delete a message we reported as failed.
+        """
+        conn = self._require_conn()
+        if self._server_supports_uidplus():
+            try:
+                status, _data = conn.uid("EXPUNGE", str(uid))
+            except Exception:
+                self._clear_deleted_flag(uid)
+                raise
+            if status != "OK":
+                self._clear_deleted_flag(uid)
+                raise imaplib.IMAP4.error(f"UID EXPUNGE of uid {uid} failed: {status}")
+            return
+        # No UIDPLUS: only safe to EXPUNGE when this UID is the sole \\Deleted.
+        try:
+            deleted = self._search_deleted_uids()
+        except Exception:
+            self._clear_deleted_flag(uid)
+            raise
         if deleted and set(deleted) != {int(uid)}:
+            self._clear_deleted_flag(uid)
             raise imaplib.IMAP4.error(
                 f"Cannot safely EXPUNGE uid {uid}: other \\Deleted messages "
                 f"present ({deleted}); server lacks UIDPLUS"
             )
-        status, _data = conn.expunge()
+        try:
+            status, _data = conn.expunge()
+        except Exception:
+            self._clear_deleted_flag(uid)
+            raise
         if status != "OK":
+            self._clear_deleted_flag(uid)
             raise imaplib.IMAP4.error(f"EXPUNGE of uid {uid} failed: {status}")
+
+    def _store_deleted_and_expunge(self, uid: int) -> None:
+        """
+        Mark uid \\Deleted then remove it without touching unrelated mail.
+
+        Without UIDPLUS, preflight SEARCH DELETED before setting the flag so a
+        safety failure does not leave the target flagged for a later EXPUNGE.
+        """
+        conn = self._require_conn()
+        if not self._server_supports_uidplus():
+            deleted = self._search_deleted_uids()
+            if deleted:
+                raise imaplib.IMAP4.error(
+                    f"Cannot safely EXPUNGE uid {uid}: other \\Deleted messages "
+                    f"present ({deleted}); server lacks UIDPLUS"
+                )
+        status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
+        self._uid_expunge(uid)
 
     def _undo_copied_uids(self, dest_mailbox: str, dest_uids: list[int]) -> None:
         """Best-effort delete of UIDs created by a COPY we need to roll back."""
@@ -507,12 +571,7 @@ class ImapImportSession:
             conn.select(self._wire_mailbox(dest_mailbox), readonly=False)
             self._readonly = False
             for dest_uid in dest_uids:
-                status, _ = conn.uid("STORE", str(dest_uid), "+FLAGS", "\\Deleted")
-                if status != "OK":
-                    raise imaplib.IMAP4.error(
-                        f"STORE \\Deleted on copied uid {dest_uid} failed: {status}"
-                    )
-                self._uid_expunge(dest_uid)
+                self._store_deleted_and_expunge(dest_uid)
         finally:
             # Reselect the source folder for the caller.
             try:
@@ -524,13 +583,8 @@ class ImapImportSession:
     def delete_uid(self, uid: int) -> None:
         """STORE \\Deleted + UID-scoped expunge on this connection (writable select)."""
         self._select(readonly=False)
-        conn = self._require_conn()
-        status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
-        if status != "OK":
-            raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
-        self._uid_expunge(uid)
-        # Next fetch should use readonly again so \Seen is not set by FETCH.
-        self._readonly = None
+        self._store_deleted_and_expunge(uid)
+        # Still selected read-write; next fetch_uid/_select(True) will re-SELECT.
 
     def move_uid(self, uid: int, dest_mailbox: str) -> None:
         """
@@ -547,7 +601,7 @@ class ImapImportSession:
         if self._server_supports_move():
             status, _data = conn.uid("MOVE", str(uid), dest)
             if status == "OK":
-                self._readonly = None
+                # Mailbox remains selected read-write from _select above.
                 return
             logger.warning(
                 "UID MOVE to %s failed (%s); falling back to COPY", dest_mailbox, status
@@ -562,19 +616,24 @@ class ImapImportSession:
                 dest_uids = self._parse_copyuid_dest_uids(conn.response("COPYUID")[1])
             except Exception:  # noqa: BLE001
                 dest_uids = []
-        status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
-        if status != "OK":
+        try:
+            self._store_deleted_and_expunge(uid)
+        except Exception as e:
             if dest_uids:
                 try:
                     self._undo_copied_uids(dest_mailbox, dest_uids)
                 except Exception as undo_err:  # noqa: BLE001
                     logger.warning(
-                        "COPY to %s succeeded but STORE failed; could not undo "
-                        "destination UIDs %s: %s",
+                        "COPY to %s succeeded but source delete failed; could not "
+                        "undo destination UIDs %s: %s",
                         dest_mailbox,
                         dest_uids,
                         undo_err,
                     )
-            raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
-        self._uid_expunge(uid)
-        self._readonly = None
+            # Preserve STORE-specific wording when that step failed.
+            if "STORE \\Deleted" in str(e):
+                raise
+            raise imaplib.IMAP4.error(
+                f"Failed to remove source uid {uid} after COPY to {dest_mailbox}: {e}"
+            ) from e
+        # Mailbox remains selected read-write from _select above.

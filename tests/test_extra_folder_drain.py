@@ -640,6 +640,7 @@ def test_move_uses_move_when_advertised():
     conn.uid.return_value = ("OK", [b""])
     sess.move_uid(8, "Archive")
     conn.uid.assert_called_with("MOVE", "8", "Archive")
+    assert sess._readonly is False
 
 
 def test_move_falls_back_to_copy_with_uid_expunge():
@@ -659,6 +660,21 @@ def test_move_falls_back_to_copy_with_uid_expunge():
     assert kinds == ["COPY", "STORE", "EXPUNGE"]
     assert conn.uid.call_args_list[2].args[1] == "8"
     conn.expunge.assert_not_called()
+    assert sess._readonly is False
+
+
+def test_delete_uid_keeps_writable_select_state():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_uidplus = True
+    conn.uid.side_effect = [
+        ("OK", [b""]),  # STORE
+        ("OK", [b""]),  # UID EXPUNGE
+    ]
+    sess.delete_uid(8)
+    assert sess._readonly is False
 
 
 def test_move_fallback_raises_when_store_fails():
@@ -713,7 +729,10 @@ def test_uid_expunge_without_uidplus_requires_sole_deleted():
     sess._conn = conn
     sess._readonly = False
     sess._supports_uidplus = False
-    conn.uid.return_value = ("OK", [b"8 9"])
+    conn.uid.side_effect = [
+        ("OK", [b"8 9"]),  # SEARCH DELETED
+        ("OK", [b""]),  # clear \\Deleted on target
+    ]
     try:
         sess._uid_expunge(8)
     except Exception as e:
@@ -721,3 +740,43 @@ def test_uid_expunge_without_uidplus_requires_sole_deleted():
     else:
         raise AssertionError("expected unsafe EXPUNGE error")
     conn.expunge.assert_not_called()
+    assert ("STORE", "8", "-FLAGS", "\\Deleted") in [
+        c.args for c in conn.uid.call_args_list
+    ]
+
+
+def test_store_deleted_preflights_before_flag_without_uidplus():
+    """Without UIDPLUS, do not mark the target \\Deleted when others are already deleted."""
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_uidplus = False
+    conn.uid.return_value = ("OK", [b"3 4"])
+    try:
+        sess._store_deleted_and_expunge(8)
+    except Exception as e:
+        assert "other" in str(e).lower() or "UIDPLUS" in str(e)
+    else:
+        raise AssertionError("expected unsafe EXPUNGE error")
+    assert [c.args[0] for c in conn.uid.call_args_list] == ["SEARCH"]
+    conn.expunge.assert_not_called()
+
+
+def test_delete_uid_without_uidplus_preflight_then_expunge():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_uidplus = False
+    conn.uid.side_effect = [
+        ("OK", [b""]),  # preflight SEARCH DELETED
+        ("OK", [b""]),  # STORE +FLAGS
+        ("OK", [b"8"]),  # post-STORE SEARCH DELETED inside _uid_expunge
+    ]
+    conn.expunge.return_value = ("OK", [b""])
+    sess.delete_uid(8)
+    kinds = [c.args[0] for c in conn.uid.call_args_list]
+    assert kinds == ["SEARCH", "STORE", "SEARCH"]
+    assert conn.uid.call_args_list[1].args[1:] == ("8", "+FLAGS", "\\Deleted")
+    conn.expunge.assert_called_once()
