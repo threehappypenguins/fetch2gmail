@@ -184,11 +184,29 @@ def resolve_junk_policy(imap_cfg: dict[str, Any]) -> FolderPolicy:
     )
 
 
+def mailbox_identity(name: str) -> str:
+    """
+    Canonical identity for comparing IMAP mailbox names.
+
+    Strips surrounding whitespace and quotes. Only INBOX is case-insensitive
+    (IMAP); all other names preserve exact server case (Work ≠ work).
+    """
+    cleaned = str(name or "").strip().strip('"').strip()
+    if cleaned.upper() == "INBOX":
+        return "INBOX"
+    return cleaned
+
+
+def same_mailbox(a: str, b: str) -> bool:
+    """True when a and b name the same mailbox under IMAP identity rules."""
+    return mailbox_identity(a) == mailbox_identity(b)
+
+
 def normalize_dest_mailbox(source: str, dest: str | None) -> str | None:
-    """Return dest if usable; None when unset or equal to source (case-insensitive)."""
+    """Return dest if usable; None when unset or equal to source (INBOX-only CI)."""
     if not dest:
         return None
-    if dest.strip().strip('"').lower() == source.strip().strip('"').lower():
+    if same_mailbox(dest, source):
         return None
     return dest
 
@@ -209,8 +227,8 @@ def mailboxes_to_verify(imap_cfg: dict[str, Any]) -> list[str]:
         name = _optional_mailbox(raw)
         if not name:
             return
-        key = name.lower()
-        if key in seen:
+        key = mailbox_identity(name)
+        if not key or key in seen:
             return
         seen.add(key)
         names.append(name)

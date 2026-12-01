@@ -154,13 +154,35 @@ def _parse_date_from_raw(raw: bytes) -> str | None:
         return None
 
 
+# Gmail API system label names (IDs usually match). Matched case-insensitively.
+GMAIL_SYSTEM_LABEL_NAMES = frozenset(
+    {
+        "INBOX",
+        "SPAM",
+        "TRASH",
+        "UNREAD",
+        "STARRED",
+        "IMPORTANT",
+        "SENT",
+        "DRAFT",
+        "CHAT",
+        "CATEGORY_PERSONAL",
+        "CATEGORY_SOCIAL",
+        "CATEGORY_PROMOTIONS",
+        "CATEGORY_UPDATES",
+        "CATEGORY_FORUMS",
+    }
+)
+
+
 def _get_system_label_id(service: Any, user_id: str, name: str, fallback: str) -> str:
     """Return a system label ID (e.g. INBOX, UNREAD). Resolve from API in case it differs."""
+    want = name.upper()
     try:
         labels = service.users().labels().list(userId=user_id).execute()
         for lab in labels.get("labels", []):
-            if lab.get("type") == "system" and lab.get("name") == name:
-                return lab["id"]
+            if lab.get("type") == "system" and str(lab.get("name") or "").upper() == want:
+                return str(lab.get("id") or fallback)
     except Exception:  # noqa: BLE001
         pass
     return fallback
@@ -179,6 +201,16 @@ def get_unread_label_id(service: Any, user_id: str = "me") -> str:
 def get_spam_label_id(service: Any, user_id: str = "me") -> str:
     """Return the SPAM system label ID so imports can land in Gmail Spam."""
     return _get_system_label_id(service, user_id, "SPAM", "SPAM")
+
+
+def get_sent_label_id(service: Any, user_id: str = "me") -> str:
+    """Return the SENT system label ID."""
+    return _get_system_label_id(service, user_id, "SENT", "SENT")
+
+
+def is_gmail_system_label_name(name: str) -> bool:
+    """True if name matches a reserved Gmail system label (any case)."""
+    return str(name or "").strip().upper() in GMAIL_SYSTEM_LABEL_NAMES
 
 
 def is_permanent_gmail_rejection(exc: BaseException) -> bool:
@@ -257,15 +289,17 @@ def _parse_message_id_from_raw(raw: bytes) -> str | None:
         return None
 
 
-def gmail_has_message_with_id(
+def find_gmail_message_id_by_rfc822(
     service: Any, user_id: str, rfc822_message_id: str
-) -> bool:
+) -> str | None:
     """
-    Return True if Gmail already has a message with the given RFC822 Message-ID
-    (checks the account, so we can skip re-importing). Used for copy-all deduplication.
+    Return the Gmail message ID for an RFC822 Message-ID, or None if absent.
+
+    Used for copy-all / cross-folder deduplication and for applying labels to an
+    already-imported message.
     """
     if not rfc822_message_id or not rfc822_message_id.strip():
-        return False
+        return None
     # Gmail search: rfc822msgid:<value>. Value may contain angle brackets; keep as-is.
     q = f"rfc822msgid:{rfc822_message_id.strip()}"
     try:
@@ -275,9 +309,45 @@ def gmail_has_message_with_id(
             .list(userId=user_id, q=q, maxResults=1)
             .execute()
         )
-        return bool(resp.get("messages"))
+        messages = resp.get("messages") or []
+        if not messages:
+            return None
+        mid = messages[0].get("id")
+        return str(mid) if mid else None
     except Exception:  # noqa: BLE001
-        return False
+        return None
+
+
+def gmail_has_message_with_id(
+    service: Any, user_id: str, rfc822_message_id: str
+) -> bool:
+    """
+    Return True if Gmail already has a message with the given RFC822 Message-ID
+    (checks the account, so we can skip re-importing). Used for copy-all deduplication.
+    """
+    return find_gmail_message_id_by_rfc822(service, user_id, rfc822_message_id) is not None
+
+
+def add_labels_to_message(
+    service: Any,
+    user_id: str,
+    gmail_message_id: str,
+    label_ids: list[str],
+) -> None:
+    """Add label IDs to an existing Gmail message (users.messages.modify)."""
+    ids = [str(x) for x in label_ids if str(x).strip()]
+    if not gmail_message_id or not ids:
+        return
+    _execute_with_backoff(
+        lambda: service.users()
+        .messages()
+        .modify(
+            userId=user_id,
+            id=gmail_message_id,
+            body={"addLabelIds": ids},
+        )
+        .execute()
+    )
 
 
 def _execute_with_backoff(request_fn, max_retries: int = 5):

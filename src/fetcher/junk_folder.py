@@ -39,6 +39,39 @@ def _decode_imap_str(value: Any) -> str:
     return str(value)
 
 
+def _decode_mailbox_name(value: Any, *, utf8: bool = False) -> str:
+    from .imap_utf7_mailboxes import decode_list_mailbox_name
+
+    return decode_list_mailbox_name(value, utf8=utf8)
+
+
+def _unescape_imap_quoted(raw: bytes) -> bytes:
+    """
+    Unescape an IMAP quoted-string body (content between the outer quotes).
+
+    RFC 3501: only \\\\ and \\\" are defined escapes; process left to right so
+    a literal backslash before a quote is preserved correctly.
+    """
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i : i + 1] == b"\\" and i + 1 < len(raw):
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return bytes(out)
+
+
+def _parse_quoted_or_atom(token: bytes) -> bytes:
+    """Strip outer quotes and unescape, or return an atom/NIL token as-is."""
+    tok = token.strip()
+    if len(tok) >= 2 and tok.startswith(b'"') and tok.endswith(b'"'):
+        return _unescape_imap_quoted(tok[1:-1])
+    return tok
+
+
 def _normalize_flag(flag: Any) -> str:
     s = _decode_imap_str(flag).strip()
     if not s.startswith("\\"):
@@ -107,9 +140,16 @@ def resolve_junk_mailbox(
     return by_special or by_name
 
 
-def parse_imaplib_list_response(data: list[Any] | None) -> list[tuple[tuple[str, ...], str, str]]:
+def parse_imaplib_list_response(
+    data: list[Any] | None,
+    *,
+    utf8: bool = False,
+) -> list[tuple[tuple[str, ...], str, str]]:
     """
     Parse imaplib ``LIST`` response lines into ``(flags, delimiter, name)`` tuples.
+
+    Mailbox names are decoded to Unicode. Without utf8 (UTF8=ACCEPT), LIST uses
+    modified UTF-7; with utf8, names are UTF-8.
     """
     out: list[tuple[tuple[str, ...], str, str]] = []
     if not data:
@@ -132,20 +172,23 @@ def parse_imaplib_list_response(data: list[Any] | None) -> list[tuple[tuple[str,
         if delim_raw.upper() == b"NIL":
             delim = "NIL"
         else:
-            delim = _decode_imap_str(delim_raw).strip('"')
-        name = _decode_imap_str(m.group("name")).strip()
-        if name.startswith('"') and name.endswith('"'):
-            name = name[1:-1]
+            delim = _decode_imap_str(_parse_quoted_or_atom(delim_raw))
+        name_raw = _parse_quoted_or_atom(m.group("name"))
+        name = _decode_mailbox_name(name_raw, utf8=utf8).strip()
         out.append((tuple(flags), delim, name))
     return out
 
 
-def list_mailboxes(conn: imaplib.IMAP4) -> list[tuple[tuple[str, ...], str, str]]:
+def list_mailboxes(
+    conn: imaplib.IMAP4,
+    *,
+    utf8: bool = False,
+) -> list[tuple[tuple[str, ...], str, str]]:
     """Run IMAP LIST and return parsed ``(flags, delimiter, name)`` entries."""
     status, data = conn.list()
     if status != "OK":
         raise imaplib.IMAP4.error(f"LIST failed: {status}")
-    return parse_imaplib_list_response(data)
+    return parse_imaplib_list_response(data, utf8=utf8)
 
 
 def mailbox_name_exists(
@@ -167,6 +210,7 @@ def find_junk_mailbox(
     conn: imaplib.IMAP4,
     *,
     override: str | None = None,
+    utf8: bool = False,
 ) -> str | None:
     """
     Resolve junk mailbox on a logged-in IMAP connection.
@@ -175,7 +219,7 @@ def find_junk_mailbox(
     Otherwise LIST + SPECIAL-USE / common-name resolve.
     """
     try:
-        folders = list_mailboxes(conn)
+        folders = list_mailboxes(conn, utf8=utf8)
     except Exception as e:  # noqa: BLE001
         logger.warning("Could not LIST mailboxes to find junk folder: %s", e)
         return None
@@ -185,7 +229,7 @@ def find_junk_mailbox(
             # Return the server's casing when possible.
             want = name.strip().strip('"').lower()
             for _flags, _delim, folder_name in folders:
-                folder = _decode_imap_str(folder_name).strip().strip('"')
+                folder = str(folder_name).strip().strip('"')
                 if folder.lower() == want:
                     return folder
             return name

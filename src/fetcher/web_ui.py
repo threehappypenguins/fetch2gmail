@@ -2223,7 +2223,7 @@ _APP_JS = r"""
       html += '</div>';
       html += '<div data-extra-folders style="margin:0.75rem 0;">';
       html += '<strong>Extra ISP folders</strong>';
-      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">INBOX and SPAM are built-in Gmail labels. Other names become Gmail labels and are applied as listed. INBOX is not added unless you include it. Blank Yes/No means use the defaults above.</p>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Built-in Gmail labels such as INBOX, SENT, and SPAM are matched by name (any case). Other names become user labels and are applied as listed. INBOX is not added unless you include it. Default under Yes/No means use Folder defaults above.</p>';
       var extras = a.extra_folders || [];
       for (var ef = 0; ef < extras.length; ef++) {
         var ex = extras[ef] || {};

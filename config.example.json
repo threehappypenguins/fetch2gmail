@@ -24,7 +24,7 @@
         "failed_mailbox": null,
         "archive_mailbox": null
       },
-      "extra_folders": []
+      "extra_folders": [],
       "use_idle": true,
       "idle_refresh_minutes": 25,
       "gmail_token_paths": []

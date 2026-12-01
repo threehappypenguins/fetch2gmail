@@ -188,7 +188,7 @@ By default each fetch also drains the ISP junk folder into **Gmail Spam** (`chec
 
 ### Extra ISP folders
 
-`extra_folders` polls additional ISP folders on the same cycle (IDLE stays on the primary mailbox). Each entry has a mailbox name and `labels` (Gmail label names). `INBOX` and `SPAM` are system labels; any other name is created as a user label. Labels are applied as listed — `INBOX` is not added unless you include it.
+`extra_folders` polls additional ISP folders on the same cycle (IDLE stays on the primary mailbox). Each entry has a mailbox name and `labels` (Gmail label names). Built-in labels such as `INBOX`, `SENT`, and `SPAM` are matched by name (any case). Any other name is created as a user label. Labels are applied as listed — `INBOX` is not added unless you include it.
 
 `folder_defaults` supplies never-mark-spam, process-for-calendar, a failed folder, and an archive folder when a folder leaves those blank. The account `never_mark_spam` checkbox still applies to the primary mailbox. `spam_policy` covers the auto-detected junk folder (defaults: never mark spam on, process for calendar off). Failed and archive names on junk fall through to `folder_defaults` when blank.
 

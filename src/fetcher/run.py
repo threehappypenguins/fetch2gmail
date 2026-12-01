@@ -14,7 +14,7 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,22 +27,25 @@ from .config import (
     load_config,
 )
 from .folder_policy import (
-    labels_include_spam,
+    mailbox_identity,
     normalize_dest_mailbox,
     parse_extra_folders,
     resolve_extra_folder_policy,
     resolve_junk_policy,
     resolve_primary_policy,
+    same_mailbox,
 )
 from .gmail_client import (
     SkipMessageError,
     _parse_message_id_from_raw,
+    add_labels_to_message,
+    find_gmail_message_id_by_rfc822,
     get_gmail_service,
     get_inbox_label_id,
     get_spam_label_id,
     get_unread_label_id,
-    gmail_has_message_with_id,
     import_message,
+    is_gmail_system_label_name,
     is_permanent_gmail_rejection,
 )
 from .imap_client import ImapImportSession
@@ -71,16 +74,72 @@ def spam_folder_override_missing_msg(override: str) -> str:
 GmailContext = tuple[Any, str | None, str, str, str, list[str]]
 
 
-def _ensure_label(service: Any, label_name: str) -> str:
-    """Return label ID for given name; create if missing."""
-    labels = service.users().labels().list(userId=USER_ID).execute()
-    for lab in labels.get("labels", []):
-        if lab.get("name") == label_name:
-            return lab["id"]
-    # Create label
-    body = {"name": label_name, "labelListVisibility": "labelShow", "messageListVisibility": "show"}
+@dataclass
+class _GmailLabelCache:
+    """Per-fetch-run cache of labels.list results and name→id resolutions."""
+
+    listed: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    resolved: dict[tuple[int, str], str] = field(default_factory=dict)
+
+
+def _labels_for_service(
+    service: Any, cache: _GmailLabelCache | None
+) -> list[dict[str, Any]]:
+    """Return Gmail labels for service; cache the list for the fetch run when given."""
+    if cache is None:
+        resp = service.users().labels().list(userId=USER_ID).execute()
+        return list(resp.get("labels") or [])
+    key = id(service)
+    if key not in cache.listed:
+        resp = service.users().labels().list(userId=USER_ID).execute()
+        cache.listed[key] = list(resp.get("labels") or [])
+    return cache.listed[key]
+
+
+def _ensure_label(
+    service: Any,
+    label_name: str,
+    *,
+    cache: _GmailLabelCache | None = None,
+) -> str:
+    """
+    Return label ID for given name; create if missing.
+
+    Matches existing labels case-insensitively (so \"Sent\" finds system SENT).
+    Never creates a label whose name is a reserved Gmail system label.
+    When cache is provided, reuses labels.list and prior name→id lookups.
+    """
+    want = label_name.casefold()
+    rkey = (id(service), want)
+    if cache is not None and rkey in cache.resolved:
+        return cache.resolved[rkey]
+    labels = _labels_for_service(service, cache)
+    for lab in labels:
+        if str(lab.get("name") or "").casefold() == want:
+            lid = str(lab["id"])
+            if cache is not None:
+                cache.resolved[rkey] = lid
+            return lid
+    if is_gmail_system_label_name(label_name):
+        # System label IDs match their canonical names when the list call failed
+        # to surface them; never call labels.create for reserved names.
+        lid = label_name.strip().upper()
+        if cache is not None:
+            cache.resolved[rkey] = lid
+        return lid
+    body = {
+        "name": label_name,
+        "labelListVisibility": "labelShow",
+        "messageListVisibility": "show",
+    }
     created = service.users().labels().create(userId=USER_ID, body=body).execute()
-    return created["id"]
+    lid = str(created["id"])
+    if cache is not None:
+        cache.resolved[rkey] = lid
+        cache.listed.setdefault(id(service), []).append(
+            {"id": lid, "name": label_name, "type": "user"}
+        )
+    return lid
 
 
 def _oauth_token_fingerprint(token_path: Path) -> str | None:
@@ -169,6 +228,7 @@ def destination_keys_for_token_invalidation(
 def _build_gmail_contexts(
     gmail_accounts: list[dict[str, Any]],
     config_dir: Path,
+    label_cache: _GmailLabelCache | None = None,
 ) -> list[GmailContext]:
     """
     Build list of (service, label_id, inbox, unread, spam, destination_keys).
@@ -191,7 +251,9 @@ def _build_gmail_contexts(
         inbox_label_id = get_inbox_label_id(service, USER_ID)
         unread_label_id = get_unread_label_id(service, USER_ID)
         spam_label_id = get_spam_label_id(service, USER_ID)
-        label_id = _ensure_label(service, label_name) if label_name else None
+        label_id = (
+            _ensure_label(service, label_name, cache=label_cache) if label_name else None
+        )
         contexts.append(
             (service, label_id, inbox_label_id, unread_label_id, spam_label_id, destination_keys)
         )
@@ -231,8 +293,16 @@ def _label_ids_for_names(
     names: list[str],
     inbox_id: str,
     spam_id: str,
+    *,
+    cache: _GmailLabelCache | None = None,
 ) -> list[str]:
-    """Resolve label names to Gmail label IDs. INBOX and SPAM are system labels."""
+    """
+    Resolve label names to Gmail label IDs.
+
+    INBOX / SPAM use the pre-resolved IDs. Other reserved system names
+    (SENT, TRASH, …) resolve via the API / canonical ID — never labels.create.
+    UNREAD is skipped (import sets it from the ISP read flag).
+    """
     out: list[str] = []
     seen: set[str] = set()
     for raw in names:
@@ -244,12 +314,33 @@ def _label_ids_for_names(
             lid = inbox_id
         elif upper == "SPAM":
             lid = spam_id
+        elif is_gmail_system_label_name(name):
+            lid = _ensure_label(service, upper, cache=cache)
         else:
-            lid = _ensure_label(service, name)
+            lid = _ensure_label(service, name, cache=cache)
         if lid and lid not in seen:
             seen.add(lid)
             out.append(lid)
     return out
+
+
+def _resolve_explicit_label_ids_by_dest(
+    gmail_contexts: list[GmailContext],
+    names: list[str],
+    *,
+    cache: _GmailLabelCache | None = None,
+) -> list[list[str]]:
+    """Resolve folder label names once per Gmail destination for this mailbox."""
+    return [
+        _label_ids_for_names(
+            service,
+            names,
+            inbox_id,
+            spam_id,
+            cache=cache,
+        )
+        for service, _label_id, inbox_id, _unread, spam_id, _dest in gmail_contexts
+    ]
 
 
 def _deliver_to_gmail_destinations(
@@ -265,6 +356,8 @@ def _deliver_to_gmail_destinations(
     log_prefix: str = "",
     deliver_as_spam: bool = False,
     explicit_label_names: list[str] | None = None,
+    explicit_label_ids_by_dest: list[list[str]] | None = None,
+    label_cache: _GmailLabelCache | None = None,
     process_for_calendar: bool = True,
 ) -> _DeliverResult:
     """
@@ -277,7 +370,13 @@ def _deliver_to_gmail_destinations(
     received the message (so new routes still get mail).
 
     When deliver_as_spam is True, imports use the SPAM system label (no INBOX,
-    no user ISP label) and never_mark_spam is forced True.
+    no user ISP label). never_mark_spam is the resolved per-folder value
+    (policy defaults keep it True unless the folder sets No).
+
+    When explicit_label_names is set and the message is already in Gmail,
+    resolve the existing message and add those labels instead of skipping.
+    Prefer explicit_label_ids_by_dest (resolved once per folder×destination)
+    over resolving names on every message.
     """
     prefix = f"{log_prefix} " if log_prefix else ""
     message_id_header = _parse_message_id_from_raw(raw)
@@ -287,9 +386,27 @@ def _deliver_to_gmail_destinations(
     all_already_had = True
     skip_entire_message = False
     permanent_rejection = False
-    effective_never_mark_spam = True if deliver_as_spam else never_mark_spam
-    if explicit_label_names is not None and labels_include_spam(explicit_label_names):
-        effective_never_mark_spam = True
+    use_explicit = (
+        explicit_label_ids_by_dest is not None or explicit_label_names is not None
+    )
+
+    def _explicit_ids_for(
+        dest_idx: int,
+        service: Any,
+        inbox_label_id: str,
+        spam_label_id: str,
+    ) -> list[str]:
+        if explicit_label_ids_by_dest is not None:
+            if dest_idx < len(explicit_label_ids_by_dest):
+                return list(explicit_label_ids_by_dest[dest_idx])
+            return []
+        return _label_ids_for_names(
+            service,
+            explicit_label_names or [],
+            inbox_label_id,
+            spam_label_id,
+            cache=label_cache,
+        )
 
     for idx, (
         service,
@@ -300,59 +417,116 @@ def _deliver_to_gmail_destinations(
         destination_keys,
     ) in enumerate(gmail_contexts):
         try:
+            # Label resolve/create is setup, not a message rejection. Only mark
+            # permanent_rejection after import_message has been attempted.
+            import_attempted = False
             dest_keys = list(destination_keys) if destination_keys else []
             dest_label = dest_keys[0] if dest_keys else f"account-{idx + 1}"
+            existing_gmail_id: str | None = None
             already_here = False
             if message_id_header:
-                already_here = gmail_has_message_with_id(
+                existing_gmail_id = find_gmail_message_id_by_rfc822(
                     service, USER_ID, message_id_header
                 )
+                already_here = existing_gmail_id is not None
             if (
                 not already_here
                 and state is not None
                 and message_hash
-                and state.has_delivered_hash_to_any(
+            ):
+                stored_id = state.get_delivered_gmail_id(
                     message_hash, dest_keys, account_id=account_id
                 )
-            ):
-                already_here = True
-                logger.debug(
-                    "%suid=%s already delivered to %s (hash+dest) [%s]",
-                    prefix,
-                    uid,
-                    dest_label,
-                    account_id,
-                )
-            if already_here:
-                if state is not None and message_hash:
-                    # Backfill every current alias so profile recovery stays linked.
-                    state.record_hash_delivery_aliases(
-                        message_hash,
-                        dest_keys,
-                        "already-present",
-                        account_id=account_id,
+                if stored_id is not None:
+                    already_here = True
+                    if stored_id and stored_id != "already-present":
+                        existing_gmail_id = stored_id
+                    logger.debug(
+                        "%suid=%s already delivered to %s (hash+dest) [%s]",
+                        prefix,
+                        uid,
+                        dest_label,
+                        account_id,
                     )
-                logger.debug(
-                    "%suid=%s already in Gmail account %s [%s]",
-                    prefix,
-                    uid,
-                    idx + 1,
-                    account_id,
-                )
+            if already_here:
+                if use_explicit:
+                    if not existing_gmail_id and message_id_header:
+                        existing_gmail_id = find_gmail_message_id_by_rfc822(
+                            service, USER_ID, message_id_header
+                        )
+                    if existing_gmail_id:
+                        label_ids = _explicit_ids_for(
+                            idx, service, inbox_label_id, spam_label_id
+                        )
+                        # Label modify is not an import; keep import_attempted
+                        # False so HTTP 400 does not quarantine to failed/.
+                        add_labels_to_message(
+                            service, USER_ID, existing_gmail_id, label_ids
+                        )
+                        if first_gmail_id is None:
+                            first_gmail_id = existing_gmail_id
+                        if state is not None and message_hash:
+                            state.record_hash_delivery_aliases(
+                                message_hash,
+                                dest_keys,
+                                existing_gmail_id,
+                                account_id=account_id,
+                            )
+                        logger.info(
+                            "%sApplied labels to existing uid=%s -> Gmail account %s "
+                            "id=%s [%s]",
+                            prefix,
+                            uid,
+                            idx + 1,
+                            existing_gmail_id,
+                            account_id,
+                        )
+                    else:
+                        # Already delivered but no resolvable Gmail ID (e.g. state
+                        # only has "already-present" and no Message-ID). Skip label
+                        # apply rather than failing the whole folder drain.
+                        if state is not None and message_hash:
+                            state.record_hash_delivery_aliases(
+                                message_hash,
+                                dest_keys,
+                                "already-present",
+                                account_id=account_id,
+                            )
+                        logger.warning(
+                            "%suid=%s already in Gmail account %s [%s] but message "
+                            "ID unknown; skipping explicit label apply",
+                            prefix,
+                            uid,
+                            idx + 1,
+                            account_id,
+                        )
+                else:
+                    if state is not None and message_hash:
+                        # Backfill every current alias so profile recovery stays linked.
+                        state.record_hash_delivery_aliases(
+                            message_hash,
+                            dest_keys,
+                            existing_gmail_id or "already-present",
+                            account_id=account_id,
+                        )
+                    logger.debug(
+                        "%suid=%s already in Gmail account %s [%s]",
+                        prefix,
+                        uid,
+                        idx + 1,
+                        account_id,
+                    )
                 continue
 
             all_already_had = False
-            use_explicit = explicit_label_names is not None
             if use_explicit:
-                label_ids = _label_ids_for_names(
-                    service,
-                    explicit_label_names or [],
-                    inbox_label_id,
-                    spam_label_id,
+                label_ids = _explicit_ids_for(
+                    idx, service, inbox_label_id, spam_label_id
                 )
             else:
                 # Spam path: SPAM only (no user "ISP Mail" label).
                 label_ids = [] if deliver_as_spam else ([label_id] if label_id else [])
+            import_attempted = True
             gmail_id = import_message(
                 service,
                 USER_ID,
@@ -361,7 +535,7 @@ def _deliver_to_gmail_destinations(
                 inbox_label_id=inbox_label_id,
                 unread_label_id=unread_label_id,
                 mark_unread=mark_unread,
-                never_mark_spam=effective_never_mark_spam,
+                never_mark_spam=never_mark_spam,
                 deliver_as_spam=deliver_as_spam and not use_explicit,
                 spam_label_id=spam_label_id,
                 explicit_labels=use_explicit,
@@ -398,7 +572,8 @@ def _deliver_to_gmail_destinations(
             all_succeeded = False
             break
         except Exception as e:
-            permanent_rejection = is_permanent_gmail_rejection(e)
+            # HTTP 400 from label list/create must not quarantine mail.
+            permanent_rejection = import_attempted and is_permanent_gmail_rejection(e)
             logger.exception(
                 "Gmail import failed for uid=%s account %s [%s]: %s",
                 uid,
@@ -450,16 +625,21 @@ def _process_mailbox(
     failed_mailbox: str | None = None,
     archive_mailbox: str | None = None,
     explicit_label_names: list[str] | None = None,
+    label_cache: _GmailLabelCache | None = None,
 ) -> tuple[_MailboxProcessResult, list[GmailContext]]:
     """
     Drain one IMAP mailbox into Gmail.
 
     only_new: UID > last_processed (run_once). False: all UIDs (copy-all).
     mark_unread for only_new is always True; for copy-all, preserves \\Seen.
+    Explicit folder labels are resolved once per Gmail destination for this mailbox.
     """
     result = _MailboxProcessResult()
     imap.select_mailbox(mailbox)
     prefix = log_prefix or ("Copy-all" if not only_new else "")
+    if label_cache is None:
+        label_cache = _GmailLabelCache()
+    explicit_label_ids_by_dest: list[list[str]] | None = None
 
     try:
         result.uid_validity = imap.get_uid_validity()
@@ -519,11 +699,34 @@ def _process_mailbox(
 
         if not gmail_contexts:
             try:
-                gmail_contexts = _build_gmail_contexts(gmail_accounts, config_dir)
+                gmail_contexts = _build_gmail_contexts(
+                    gmail_accounts, config_dir, label_cache=label_cache
+                )
             except Exception as e:
                 logger.exception("Gmail API init failed [%s]: %s", account_id, e)
                 result.error = str(e)
                 result.fatal = True
+                return result, gmail_contexts
+
+        if (
+            explicit_label_names is not None
+            and explicit_label_ids_by_dest is None
+        ):
+            try:
+                explicit_label_ids_by_dest = _resolve_explicit_label_ids_by_dest(
+                    gmail_contexts,
+                    explicit_label_names,
+                    cache=label_cache,
+                )
+            except Exception as e:
+                # Label list/create failure is setup, not a message rejection.
+                logger.exception(
+                    "Gmail label setup failed [%s] mailbox=%s: %s",
+                    account_id,
+                    mailbox,
+                    e,
+                )
+                result.error = f"Gmail label setup failed for mailbox={mailbox}: {e}"
                 return result, gmail_contexts
 
         mark_unread = True if only_new else (not msg.is_seen)
@@ -539,10 +742,17 @@ def _process_mailbox(
             log_prefix=prefix,
             deliver_as_spam=deliver_as_spam,
             explicit_label_names=explicit_label_names,
+            explicit_label_ids_by_dest=explicit_label_ids_by_dest,
+            label_cache=label_cache,
             process_for_calendar=process_for_calendar,
         )
 
-        failed_dest = normalize_dest_mailbox(mailbox, failed_mailbox)
+        # Copy-only mode leaves the ISP mailbox untouched: no failed/archive moves.
+        failed_dest = (
+            normalize_dest_mailbox(mailbox, failed_mailbox)
+            if delete_after_import
+            else None
+        )
         if deliver.skip_entire_message or (
             not deliver.all_succeeded and deliver.permanent_rejection
         ):
@@ -613,27 +823,35 @@ def _process_mailbox(
                 msg.uid,
                 account_id=account_id,
             )
+            try:
+                _remove_from_source(
+                    imap,
+                    mailbox=mailbox,
+                    uid=msg.uid,
+                    account_id=account_id,
+                    archive_mailbox=archive_mailbox,
+                    delete_after_import=delete_after_import,
+                    result=result,
+                    already=True,
+                )
+            except Exception as e:
+                result.error = f"Archive move failed for uid={msg.uid}: {e}"
+                logger.warning(
+                    "Stopping mailbox=%s after archive failure for uid=%s [%s]: %s",
+                    mailbox,
+                    msg.uid,
+                    account_id,
+                    e,
+                )
+                break
             state.set_last_processed_uid(
                 mailbox, result.uid_validity, msg.uid, account_id=account_id
             )
-            _remove_from_source(
-                imap,
-                mailbox=mailbox,
-                uid=msg.uid,
-                account_id=account_id,
-                archive_mailbox=archive_mailbox,
-                delete_after_import=delete_after_import,
-                result=result,
-                already=True,
-            )
             continue
 
-        empty_import = (
-            (not deliver.any_imported or deliver.first_gmail_id is None)
-            if only_new
-            else (not deliver.any_imported and deliver.first_gmail_id is None)
-        )
-        if empty_import:
+        # Stop when nothing was imported or no Gmail ID came back (same for
+        # only_new and copy-all).
+        if not deliver.any_imported or deliver.first_gmail_id is None:
             result.error = f"Empty Gmail import result for uid={msg.uid}"
             logger.warning(
                 "Stopping mailbox=%s after empty import result for uid=%s [%s]",
@@ -652,19 +870,30 @@ def _process_mailbox(
             msg.uid,
             account_id=account_id,
         )
+        result.imported += 1
+        try:
+            _remove_from_source(
+                imap,
+                mailbox=mailbox,
+                uid=msg.uid,
+                account_id=account_id,
+                archive_mailbox=archive_mailbox,
+                delete_after_import=delete_after_import,
+                result=result,
+                already=False,
+            )
+        except Exception as e:
+            result.error = f"Archive move failed for uid={msg.uid}: {e}"
+            logger.warning(
+                "Stopping mailbox=%s after archive failure for uid=%s [%s]: %s",
+                mailbox,
+                msg.uid,
+                account_id,
+                e,
+            )
+            break
         state.set_last_processed_uid(
             mailbox, result.uid_validity, msg.uid, account_id=account_id
-        )
-        result.imported += 1
-        _remove_from_source(
-            imap,
-            mailbox=mailbox,
-            uid=msg.uid,
-            account_id=account_id,
-            archive_mailbox=archive_mailbox,
-            delete_after_import=delete_after_import,
-            result=result,
-            already=False,
         )
 
     return result, gmail_contexts
@@ -681,30 +910,42 @@ def _remove_from_source(
     result: _MailboxProcessResult,
     already: bool,
 ) -> None:
-    """Archive (move) after success, otherwise delete when configured."""
-    archive = normalize_dest_mailbox(mailbox, archive_mailbox)
-    if archive:
-        try:
-            imap.move_uid(uid, archive)
-            result.deleted += 1
-            logger.info(
-                "Moved uid=%s mailbox=%s to archive %r [%s]",
-                uid,
-                mailbox,
-                archive,
-                account_id,
-            )
-        except Exception as e:
-            logger.warning(
-                "Archive move failed for uid=%s [%s] mailbox=%s -> %s: %s",
-                uid,
-                account_id,
-                mailbox,
-                archive,
-                e,
-            )
-        return
+    """Archive (move) after success, otherwise delete when configured.
+
+    When delete_after_import is False (copy-only), leave the source folder alone.
+    When archive is set but equals the source mailbox, leave the message in place
+    (do not fall through to delete).
+
+    Raises on archive move failure so the caller can stop without advancing the UID.
+    Delete failures are logged only (message is already in Gmail).
+    """
     if not delete_after_import:
+        return
+    if archive_mailbox and str(archive_mailbox).strip():
+        archive = normalize_dest_mailbox(mailbox, archive_mailbox)
+        if archive:
+            try:
+                imap.move_uid(uid, archive)
+                result.deleted += 1
+                logger.info(
+                    "Moved uid=%s mailbox=%s to archive %r [%s]",
+                    uid,
+                    mailbox,
+                    archive,
+                    account_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Archive move failed for uid=%s [%s] mailbox=%s -> %s: %s",
+                    uid,
+                    account_id,
+                    mailbox,
+                    archive,
+                    e,
+                )
+                raise
+            return
+        # Explicit self-archive: message is already where it should stay.
         return
     try:
         imap.delete_uid(uid)
@@ -726,10 +967,6 @@ def _remove_from_source(
                 mailbox,
                 e,
             )
-
-
-def _same_mailbox(a: str, b: str) -> bool:
-    return a.strip().strip('"').lower() == b.strip().strip('"').lower()
 
 
 def _join_warning(current: str | None, message: str) -> str:
@@ -757,24 +994,27 @@ def _drain_extra_and_junk(
     check_spam_folder: bool,
     spam_mailbox_override: str | None,
     run_error: str | None,
+    label_cache: _GmailLabelCache | None = None,
 ) -> tuple[int, int, int, str | None, str | None, list[GmailContext]]:
     """Drain extra folders, then auto-detected junk if it was not already drained."""
     imported = 0
     skipped = 0
     deleted = 0
     warning: str | None = None
-    drained = {primary_mailbox.strip().strip('"').lower()}
+    drained = {mailbox_identity(primary_mailbox)}
+    if label_cache is None:
+        label_cache = _GmailLabelCache()
 
     if not run_error:
         for extra in parse_extra_folders(imap_cfg):
-            if _same_mailbox(extra.mailbox, primary_mailbox):
+            if same_mailbox(extra.mailbox, primary_mailbox):
                 logger.info(
                     "Extra folder %r is the primary mailbox [%s]; skipping",
                     extra.mailbox,
                     account_id,
                 )
                 continue
-            if extra.mailbox.strip().strip('"').lower() in drained:
+            if mailbox_identity(extra.mailbox) in drained:
                 continue
             try:
                 exists = imap.mailbox_exists(extra.mailbox)
@@ -817,11 +1057,12 @@ def _drain_extra_and_junk(
                 failed_mailbox=policy.failed_mailbox,
                 archive_mailbox=policy.archive_mailbox,
                 explicit_label_names=extra.labels,
+                label_cache=label_cache,
             )
             imported += res.imported
             skipped += res.skipped_duplicate
             deleted += res.deleted
-            drained.add(extra.mailbox.strip().strip('"').lower())
+            drained.add(mailbox_identity(extra.mailbox))
             if res.error:
                 if res.fatal:
                     warning = _join_warning(
@@ -848,7 +1089,7 @@ def _drain_extra_and_junk(
             )
             warning = _join_warning(warning, missing)
             logger.warning("%s [%s]", missing, account_id)
-        elif junk.strip().strip('"').lower() in drained:
+        elif mailbox_identity(junk) in drained:
             logger.info(
                 "Junk folder %r already drained [%s]; skipping duplicate",
                 junk,
@@ -875,6 +1116,7 @@ def _drain_extra_and_junk(
                 process_for_calendar=junk_policy.process_for_calendar,
                 failed_mailbox=junk_policy.failed_mailbox,
                 archive_mailbox=junk_policy.archive_mailbox,
+                label_cache=label_cache,
             )
             imported += spam_res.imported
             skipped += spam_res.skipped_duplicate
@@ -883,9 +1125,7 @@ def _drain_extra_and_junk(
                 if spam_res.fatal:
                     warning = _join_warning(
                         warning,
-                        spam_folder_override_missing_msg(junk)
-                        if spam_mailbox_override
-                        else SPAM_FOLDER_MISSING_MSG,
+                        f"ISP junk folder {junk!r} could not be read: {spam_res.error}",
                     )
                     logger.warning(
                         "Spam folder drain failed [%s] mailbox=%s: %s",
@@ -968,6 +1208,7 @@ def run_once(
     run_error: str | None = None
     spam_folder_warning: str | None = None
     gmail_contexts: list[GmailContext] = []
+    label_cache = _GmailLabelCache()
     uid_validity = 0
 
     try:
@@ -996,6 +1237,7 @@ def run_once(
                 process_for_calendar=primary_policy.process_for_calendar,
                 failed_mailbox=primary_policy.failed_mailbox,
                 archive_mailbox=primary_policy.archive_mailbox,
+                label_cache=label_cache,
             )
             imported += primary.imported
             skipped_duplicate += primary.skipped_duplicate
@@ -1031,6 +1273,7 @@ def run_once(
                     check_spam_folder=check_spam_folder,
                     spam_mailbox_override=spam_mailbox_override,
                     run_error=run_error,
+                    label_cache=label_cache,
                 )
             )
             imported += extra_i
@@ -1119,6 +1362,7 @@ def run_copy_all(
     run_error: str | None = None
     spam_folder_warning: str | None = None
     gmail_contexts: list[GmailContext] = []
+    label_cache = _GmailLabelCache()
     uid_validity = 0
 
     try:
@@ -1148,6 +1392,7 @@ def run_copy_all(
                 process_for_calendar=primary_policy.process_for_calendar,
                 failed_mailbox=primary_policy.failed_mailbox,
                 archive_mailbox=primary_policy.archive_mailbox,
+                label_cache=label_cache,
             )
             imported += primary.imported
             skipped_duplicate += primary.skipped_duplicate
@@ -1183,6 +1428,7 @@ def run_copy_all(
                     check_spam_folder=check_spam_folder,
                     spam_mailbox_override=spam_mailbox_override,
                     run_error=run_error,
+                    label_cache=label_cache,
                 )
             )
             imported += extra_i

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from googleapiclient.errors import HttpError
+
 from fetcher.gmail_client import import_message
 from fetcher.run import _deliver_to_gmail_destinations
 
@@ -13,12 +15,19 @@ def _ctx(*dest_keys: str):
     return (MagicMock(name="service"), "LBL", "INBOX", "UNREAD", "SPAM", keys)
 
 
+def _http(status: int) -> HttpError:
+    resp = MagicMock()
+    resp.status = status
+    resp.reason = "err"
+    return HttpError(resp, b"{}")
+
+
 RAW = b"From: spam@example.com\r\nMessage-ID: <spam1@example.com>\r\n\r\nbody"
 HASH = "spamhash1"
 
 
 @patch("fetcher.run.import_message", return_value="gid-spam")
-@patch("fetcher.run.gmail_has_message_with_id", return_value=False)
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
 def test_deliver_as_spam_uses_spam_label_no_user_label(mock_has, mock_import):
     result = _deliver_to_gmail_destinations(
         gmail_contexts=[_ctx("gmail:a@example.com")],
@@ -26,7 +35,7 @@ def test_deliver_as_spam_uses_spam_label_no_user_label(mock_has, mock_import):
         uid=7,
         account_id="isp1",
         message_hash=HASH,
-        never_mark_spam=False,  # primary setting; spam path forces True
+        never_mark_spam=False,  # resolved per-folder value is honored
         mark_unread=True,
         deliver_as_spam=True,
     )
@@ -35,9 +44,32 @@ def test_deliver_as_spam_uses_spam_label_no_user_label(mock_has, mock_import):
     mock_import.assert_called_once()
     kwargs = mock_import.call_args.kwargs
     assert kwargs["deliver_as_spam"] is True
-    assert kwargs["never_mark_spam"] is True
+    assert kwargs["never_mark_spam"] is False
     assert kwargs["label_ids"] == []
     assert kwargs["spam_label_id"] == "SPAM"
+
+
+@patch("fetcher.run.import_message", return_value="gid-spam-lbl")
+@patch("fetcher.run._ensure_label", side_effect=lambda service, name, **kwargs: name)
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_explicit_spam_label_honors_never_mark_spam_false(
+    mock_has, mock_ensure, mock_import
+):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=8,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=False,
+        mark_unread=True,
+        explicit_label_names=["SPAM"],
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["never_mark_spam"] is False
+    assert kwargs["label_ids"] == ["SPAM"]
+    assert kwargs["explicit_labels"] is True
 
 
 @patch("fetcher.gmail_client._execute_with_backoff")
@@ -117,3 +149,132 @@ def test_import_message_explicit_labels_omit_inbox(mock_exec):
     assert label_ids == ["SentLabel"]
     assert "INBOX" not in label_ids
     assert call_kwargs["processForCalendar"] is False
+
+
+@patch("fetcher.run.import_message")
+@patch("fetcher.run._label_ids_for_names", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_label_setup_400_is_not_permanent_rejection(mock_has, mock_labels, mock_import):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=7,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=["Bad/Label"],
+    )
+    assert result.all_succeeded is False
+    assert result.permanent_rejection is False
+    mock_import.assert_not_called()
+
+
+@patch("fetcher.run._ensure_label")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_sent_resolves_as_system_label_not_create(mock_has, mock_ensure):
+    from fetcher.run import _label_ids_for_names
+
+    mock_ensure.side_effect = lambda service, name, **kwargs: name
+    ids = _label_ids_for_names(
+        MagicMock(),
+        ["INBOX", "Sent"],
+        inbox_id="INBOX",
+        spam_id="SPAM",
+    )
+    assert ids == ["INBOX", "SENT"]
+    mock_ensure.assert_called_once()
+    assert mock_ensure.call_args.args == (mock_ensure.call_args.args[0], "SENT")
+    assert mock_ensure.call_args.kwargs.get("cache") is None
+
+
+def test_ensure_label_matches_system_sent_case_insensitive_without_create():
+    from fetcher.run import _ensure_label
+
+    service = MagicMock()
+    service.users.return_value.labels.return_value.list.return_value.execute.return_value = {
+        "labels": [
+            {"id": "SENT", "name": "SENT", "type": "system"},
+            {"id": "Label_1", "name": "ISP Mail", "type": "user"},
+        ]
+    }
+    assert _ensure_label(service, "Sent") == "SENT"
+    service.users.return_value.labels.return_value.create.assert_not_called()
+
+
+def test_ensure_label_cache_lists_once_and_reuses_id():
+    from fetcher.run import _GmailLabelCache, _ensure_label
+
+    cache = _GmailLabelCache()
+    service = MagicMock()
+    service.users.return_value.labels.return_value.list.return_value.execute.return_value = {
+        "labels": [{"id": "Label_9", "name": "Projects", "type": "user"}]
+    }
+    assert _ensure_label(service, "Projects", cache=cache) == "Label_9"
+    assert _ensure_label(service, "projects", cache=cache) == "Label_9"
+    service.users.return_value.labels.return_value.list.assert_called_once()
+    service.users.return_value.labels.return_value.create.assert_not_called()
+
+
+@patch("fetcher.run.import_message", return_value="gid")
+@patch("fetcher.run._label_ids_for_names")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_pre_resolved_label_ids_skip_per_message_resolve(
+    mock_has, mock_resolve, mock_import
+):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=7,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=["Projects"],
+        explicit_label_ids_by_dest=[["Label_9"]],
+    )
+    assert result.all_succeeded is True
+    mock_resolve.assert_not_called()
+    assert mock_import.call_args.kwargs["label_ids"] == ["Label_9"]
+
+
+@patch("fetcher.run.import_message", return_value="gid")
+@patch("fetcher.run._ensure_label")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_deliver_sent_label_does_not_call_create_path_with_title_case(
+    mock_has, mock_ensure, mock_import
+):
+    mock_ensure.side_effect = lambda service, name, **kwargs: name
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=7,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=["Sent"],
+    )
+    assert result.all_succeeded is True
+    mock_ensure.assert_called_once()
+    assert mock_ensure.call_args.args[1] == "SENT"
+    assert mock_import.call_args.kwargs["label_ids"] == ["SENT"]
+    assert mock_import.call_args.kwargs["explicit_labels"] is True
+
+
+@patch("fetcher.run.import_message", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_import_400_is_permanent_rejection(mock_has, mock_import):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=7,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        deliver_as_spam=True,
+    )
+    assert result.all_succeeded is False
+    assert result.permanent_rejection is True
+    mock_import.assert_called_once()

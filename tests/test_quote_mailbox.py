@@ -24,3 +24,9 @@ def test_already_quoted():
 
 def test_quote_escapes_inner_quotes():
     assert quote_mailbox('Say "hi"') == '"Say \\"hi\\""'
+
+
+def test_imap_specials_are_quoted():
+    assert quote_mailbox("folder{1}") == '"folder{1}"'
+    assert quote_mailbox("50%") == '"50%"'
+    assert quote_mailbox("star*mail") == '"star*mail"'

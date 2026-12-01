@@ -1,11 +1,14 @@
 """Per-folder policy resolution."""
 
 from fetcher.folder_policy import (
+    mailbox_identity,
     mailboxes_to_verify,
+    normalize_dest_mailbox,
     resolve_extra_folder_policy,
     resolve_junk_policy,
     resolve_primary_policy,
     parse_extra_folders,
+    same_mailbox,
 )
 
 
@@ -80,3 +83,34 @@ def test_mailboxes_to_verify_includes_extra_and_skips_spam_when_disabled():
         }
     )
     assert names == ["Failed", "Sent", "Old"]
+
+
+def test_mailbox_identity_preserves_case_except_inbox():
+    assert mailbox_identity("Work") == "Work"
+    assert mailbox_identity("work") == "work"
+    assert mailbox_identity('"Work"') == "Work"
+    assert mailbox_identity("inbox") == "INBOX"
+    assert mailbox_identity("INBOX") == "INBOX"
+    assert same_mailbox("INBOX", "Inbox") is True
+    assert same_mailbox("Work", "work") is False
+
+
+def test_normalize_dest_mailbox_only_collapses_inbox_case():
+    assert normalize_dest_mailbox("INBOX", "inbox") is None
+    assert normalize_dest_mailbox("Work", "work") == "work"
+    assert normalize_dest_mailbox("Work", "Work") is None
+
+
+def test_mailboxes_to_verify_keeps_case_distinct_names():
+    names = mailboxes_to_verify(
+        {
+            "check_spam_folder": False,
+            "mailbox": "Work",
+            "extra_folders": [
+                {"mailbox": "work", "labels": ["work"]},
+                {"mailbox": "INBOX", "labels": ["INBOX"]},
+                {"mailbox": "inbox", "labels": ["INBOX"]},
+            ],
+        }
+    )
+    assert names == ["work", "INBOX"]

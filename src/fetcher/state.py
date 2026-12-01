@@ -346,21 +346,35 @@ class StateStore:
         account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
         """True if any alias identity already has a delivery record for this hash."""
+        return self.get_delivered_gmail_id(
+            message_hash, destination_keys, account_id=account_id
+        ) is not None
+
+    def get_delivered_gmail_id(
+        self,
+        message_hash: str,
+        destination_keys: list[str] | set[str],
+        account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> str | None:
+        """Return a stored Gmail message ID for this hash at any alias, if known."""
         keys = [str(k).strip() for k in destination_keys if str(k).strip()]
         if not keys:
-            return False
+            return None
         self.connect()
         assert self._conn is not None
         placeholders = ",".join("?" * len(keys))
         row = self._conn.execute(
             f"""
-            SELECT 1 FROM hash_deliveries
+            SELECT gmail_message_id FROM hash_deliveries
             WHERE account_id = ? AND message_hash = ? AND destination_key IN ({placeholders})
+            ORDER BY CASE WHEN gmail_message_id = 'already-present' THEN 1 ELSE 0 END
             LIMIT 1
             """,
             (account_id, message_hash, *keys),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return None
+        return str(row[0]) if row[0] is not None else None
 
     def record_hash_delivery(
         self,

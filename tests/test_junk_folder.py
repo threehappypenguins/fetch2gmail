@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fetcher.junk_folder import (
+    mailbox_name_exists,
     parse_imaplib_list_response,
     resolve_junk_mailbox,
 )
@@ -69,9 +70,26 @@ def test_empty_override_falls_through():
 
 
 def test_mailbox_name_exists_case_insensitive():
-    from fetcher.junk_folder import mailbox_name_exists
-
     folders = [([], "/", "INBOX"), (["\\Junk"], "/", "Spam")]
     assert mailbox_name_exists(folders, "Spam") is True
     assert mailbox_name_exists(folders, "spam") is True
     assert mailbox_name_exists(folders, "Junk") is False
+
+
+def test_parse_unescapes_quoted_mailbox_name():
+    from fetcher.imap_client import quote_mailbox
+
+    # LIST returns: "Junk \"ISP\" Folder"
+    data = [b'(\\HasNoChildren) "/" "Junk \\"ISP\\" Folder"']
+    parsed = parse_imaplib_list_response(data)
+    assert parsed[0][2] == 'Junk "ISP" Folder'
+    # Selecting must quote once, not double-escape leftover backslashes.
+    assert quote_mailbox(parsed[0][2]) == '"Junk \\"ISP\\" Folder"'
+    assert mailbox_name_exists(parsed, 'Junk "ISP" Folder') is True
+
+
+def test_parse_unescapes_backslash_then_quote():
+    # Wire body: \\ \"  → literal backslash then quote
+    data = [b'(\\HasNoChildren) "/" "foo\\\\\\"bar"']
+    parsed = parse_imaplib_list_response(data)
+    assert parsed[0][2] == 'foo\\"bar'
