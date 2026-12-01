@@ -390,7 +390,7 @@ class ImapImportSession:
         )
 
     def mailbox_exists(self, name: str) -> bool:
-        """True if LIST contains this mailbox (case-insensitive)."""
+        """True if LIST contains this mailbox (INBOX CI; other names exact)."""
         from .junk_folder import list_mailboxes, mailbox_name_exists
 
         if self._listed is None:

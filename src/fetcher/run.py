@@ -27,6 +27,7 @@ from .config import (
     load_config,
 )
 from .folder_policy import (
+    configured_move_destinations,
     mailbox_identity,
     normalize_dest_mailbox,
     parse_extra_folders,
@@ -458,11 +459,33 @@ def _deliver_to_gmail_destinations(
                         label_ids = _explicit_ids_for(
                             idx, service, inbox_label_id, spam_label_id
                         )
-                        # Label modify is not an import; keep import_attempted
-                        # False so HTTP 400 does not quarantine to failed/.
-                        add_labels_to_message(
-                            service, USER_ID, existing_gmail_id, label_ids
-                        )
+                        # Best-effort labels on an already-delivered message.
+                        # Failure must not clear all_already_had / stop the folder
+                        # as an import error — treat as skip and keep draining.
+                        try:
+                            add_labels_to_message(
+                                service, USER_ID, existing_gmail_id, label_ids
+                            )
+                            logger.info(
+                                "%sApplied labels to existing uid=%s -> Gmail "
+                                "account %s id=%s [%s]",
+                                prefix,
+                                uid,
+                                idx + 1,
+                                existing_gmail_id,
+                                account_id,
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(
+                                "%sCould not apply labels to existing uid=%s "
+                                "Gmail account %s id=%s [%s]: %s",
+                                prefix,
+                                uid,
+                                idx + 1,
+                                existing_gmail_id,
+                                account_id,
+                                e,
+                            )
                         if first_gmail_id is None:
                             first_gmail_id = existing_gmail_id
                         if state is not None and message_hash:
@@ -472,15 +495,6 @@ def _deliver_to_gmail_destinations(
                                 existing_gmail_id,
                                 account_id=account_id,
                             )
-                        logger.info(
-                            "%sApplied labels to existing uid=%s -> Gmail account %s "
-                            "id=%s [%s]",
-                            prefix,
-                            uid,
-                            idx + 1,
-                            existing_gmail_id,
-                            account_id,
-                        )
                     else:
                         # Already delivered but no resolvable Gmail ID (e.g. state
                         # only has "already-present" and no Message-ID). Skip label
@@ -783,11 +797,8 @@ def _process_mailbox(
                     mailbox, result.uid_validity, msg.uid, account_id=account_id
                 )
                 continue
-            if deliver.skip_entire_message:
-                state.set_last_processed_uid(
-                    mailbox, result.uid_validity, msg.uid, account_id=account_id
-                )
-                continue
+            # No failed folder: leave the watermark alone so the same UID retries
+            # next cycle (SkipMessageError and HTTP 400 share this path).
             result.error = (
                 f"Gmail rejected uid={msg.uid} "
                 f"(permanent; no failed folder configured)"
@@ -1002,6 +1013,11 @@ def _drain_extra_and_junk(
     deleted = 0
     warning: str | None = None
     drained = {mailbox_identity(primary_mailbox)}
+    # When moves are enabled, never drain configured archive/failed destinations
+    # in the same fetch (messages just moved there must stay put).
+    if delete_after_import:
+        for dest in configured_move_destinations(imap_cfg):
+            drained.add(mailbox_identity(dest))
     if label_cache is None:
         label_cache = _GmailLabelCache()
 
@@ -1015,6 +1031,12 @@ def _drain_extra_and_junk(
                 )
                 continue
             if mailbox_identity(extra.mailbox) in drained:
+                logger.info(
+                    "Extra folder %r is already drained or a move destination [%s]; "
+                    "skipping",
+                    extra.mailbox,
+                    account_id,
+                )
                 continue
             try:
                 exists = imap.mailbox_exists(extra.mailbox)
@@ -1080,8 +1102,23 @@ def _drain_extra_and_junk(
                     break
 
     if check_spam_folder and not run_error:
-        junk = imap.find_junk_mailbox(override=spam_mailbox_override)
-        if not junk:
+        junk: str | None = None
+        junk_list_error: str | None = None
+        try:
+            junk = imap.find_junk_mailbox(override=spam_mailbox_override)
+        except Exception as e:  # noqa: BLE001
+            label = (
+                spam_mailbox_override.strip()
+                if isinstance(spam_mailbox_override, str)
+                and spam_mailbox_override.strip()
+                else "junk/spam"
+            )
+            junk_list_error = f"ISP junk folder {label!r} could not be read: {e}"
+
+        if junk_list_error:
+            warning = _join_warning(warning, junk_list_error)
+            logger.warning("%s [%s]", junk_list_error, account_id)
+        elif not junk:
             missing = (
                 spam_folder_override_missing_msg(spam_mailbox_override)
                 if spam_mailbox_override
@@ -1091,7 +1128,8 @@ def _drain_extra_and_junk(
             logger.warning("%s [%s]", missing, account_id)
         elif mailbox_identity(junk) in drained:
             logger.info(
-                "Junk folder %r already drained [%s]; skipping duplicate",
+                "Junk folder %r already drained or a move destination [%s]; "
+                "skipping",
                 junk,
                 account_id,
             )

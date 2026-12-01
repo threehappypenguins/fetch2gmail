@@ -211,6 +211,39 @@ def normalize_dest_mailbox(source: str, dest: str | None) -> str | None:
     return dest
 
 
+def configured_move_destinations(imap_cfg: dict[str, Any]) -> list[str]:
+    """
+    Failed/archive destination mailbox names from primary, extras, and junk policy.
+
+    Used so a same-fetch drain does not reprocess messages that were just moved
+    into these folders.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        name = _optional_mailbox(raw)
+        if not name:
+            return
+        key = mailbox_identity(name)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        names.append(name)
+
+    primary = resolve_primary_policy(imap_cfg)
+    _add(primary.failed_mailbox)
+    _add(primary.archive_mailbox)
+    for folder in parse_extra_folders(imap_cfg):
+        policy = resolve_extra_folder_policy(imap_cfg, folder)
+        _add(policy.failed_mailbox)
+        _add(policy.archive_mailbox)
+    junk = resolve_junk_policy(imap_cfg)
+    _add(junk.failed_mailbox)
+    _add(junk.archive_mailbox)
+    return names
+
+
 def labels_include_spam(labels: list[str] | None) -> bool:
     """True if any label name is SPAM (case-insensitive)."""
     if not labels:

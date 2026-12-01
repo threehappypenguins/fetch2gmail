@@ -195,13 +195,20 @@ def mailbox_name_exists(
     folders: Iterable[tuple[Any, Any, Any]],
     name: str,
 ) -> bool:
-    """True if *name* matches a LIST mailbox (case-insensitive, ignoring quotes)."""
-    want = _decode_imap_str(name).strip().strip('"').lower()
+    """
+    True if *name* matches a LIST mailbox under IMAP identity rules.
+
+    Only INBOX is case-insensitive; other names must match exactly
+    (after stripping surrounding whitespace/quotes).
+    """
+    from .folder_policy import mailbox_identity, same_mailbox
+
+    want = mailbox_identity(_decode_imap_str(name))
     if not want:
         return False
     for _flags, _delim, folder_name in folders:
         folder = _decode_imap_str(folder_name).strip().strip('"')
-        if folder.lower() == want:
+        if same_mailbox(folder, want):
             return True
     return False
 
@@ -217,20 +224,20 @@ def find_junk_mailbox(
 
     When *override* is set, LIST and return it only if that mailbox exists.
     Otherwise LIST + SPECIAL-USE / common-name resolve.
+
+    LIST failures raise (do not return None) so callers can distinguish
+    "folder missing" from "could not list folders".
     """
-    try:
-        folders = list_mailboxes(conn, utf8=utf8)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Could not LIST mailboxes to find junk folder: %s", e)
-        return None
+    from .folder_policy import same_mailbox
+
+    folders = list_mailboxes(conn, utf8=utf8)
     if override is not None and str(override).strip():
         name = str(override).strip()
         if mailbox_name_exists(folders, name):
-            # Return the server's casing when possible.
-            want = name.strip().strip('"').lower()
+            # Return the server's exact name (INBOX may differ only by case).
             for _flags, _delim, folder_name in folders:
                 folder = str(folder_name).strip().strip('"')
-                if folder.lower() == want:
+                if same_mailbox(folder, name):
                     return folder
             return name
         return None

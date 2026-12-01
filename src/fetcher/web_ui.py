@@ -866,12 +866,14 @@ def _verify_configured_mailboxes(
         raise ValueError(f"IMAP connection failed: {e}") from e
     except OSError as e:
         raise ValueError(f"IMAP connection failed: {e}") from e
+    from .folder_policy import same_mailbox
+
     spam_name = (imap_cfg.get("spam_mailbox") or "").strip()
     missing_msgs: list[str] = []
     for name in names:
         if present.get(name):
             continue
-        if spam_name and name.lower() == spam_name.lower():
+        if spam_name and same_mailbox(name, spam_name):
             missing_msgs.append(spam_folder_override_missing_msg(name))
         else:
             missing_msgs.append(
@@ -2133,7 +2135,7 @@ _APP_JS = r"""
         archive_mailbox: prev.archive_mailbox || null,
         folder_defaults: (function() {
           var el = card.querySelector('[data-folder-defaults]');
-          return el ? policyFromScope(el, true) : (prev.folder_defaults || null);
+          return el ? policyFromScope(el, false) : (prev.folder_defaults || null);
         })(),
         spam_policy: (function() {
           var el = card.querySelector('[data-spam-policy]');
@@ -2207,14 +2209,8 @@ _APP_JS = r"""
       html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Leave blank to auto-detect via IMAP SPECIAL-USE \\Junk or common names (Junk, Spam, …).</p>';
       html += '<div data-folder-defaults style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
       html += '<strong>Folder defaults</strong>';
-      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Used when an extra folder leaves a setting blank. Primary never-mark-spam stays the checkbox above. Primary calendar, failed, and archive use these values. Junk uses its own Yes/No below.</p>';
-      var fd = a.folder_defaults || {};
-      html += policyFields({
-        never_mark_spam: fd.never_mark_spam == null ? (a.never_mark_spam !== false) : fd.never_mark_spam,
-        process_for_calendar: fd.process_for_calendar == null ? true : fd.process_for_calendar,
-        failed_mailbox: fd.failed_mailbox,
-        archive_mailbox: fd.archive_mailbox
-      }, true, 'None');
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Used when an extra folder leaves a setting at Default. Default here means no override (null) so extras fall through to the account checkbox / built-in defaults. Primary never-mark-spam stays the checkbox above. Junk uses its own Yes/No below.</p>';
+      html += policyFields(a.folder_defaults || {}, false, 'None');
       html += '</div>';
       html += '<div data-spam-policy style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
       html += '<strong>Junk / spam folder</strong>';

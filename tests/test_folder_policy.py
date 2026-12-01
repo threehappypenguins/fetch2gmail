@@ -1,6 +1,7 @@
 """Per-folder policy resolution."""
 
 from fetcher.folder_policy import (
+    configured_move_destinations,
     mailbox_identity,
     mailboxes_to_verify,
     normalize_dest_mailbox,
@@ -114,3 +115,17 @@ def test_mailboxes_to_verify_keeps_case_distinct_names():
         }
     )
     assert names == ["work", "INBOX"]
+
+
+def test_configured_move_destinations_collects_primary_extra_and_junk():
+    names = configured_move_destinations(
+        {
+            "archive_mailbox": "Archive",
+            "folder_defaults": {"failed_mailbox": "Failed"},
+            "extra_folders": [
+                {"mailbox": "Sent", "labels": ["Sent"], "archive_mailbox": "SentArchive"}
+            ],
+            "spam_policy": {"archive_mailbox": "JunkArchive"},
+        }
+    )
+    assert names == ["Failed", "Archive", "SentArchive", "JunkArchive"]

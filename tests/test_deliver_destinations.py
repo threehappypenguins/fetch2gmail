@@ -131,7 +131,7 @@ def test_explicit_labels_applied_from_hash_delivery_id(
 @patch("fetcher.run.add_labels_to_message", side_effect=_http(400))
 @patch("fetcher.run.import_message")
 @patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value="gid-existing")
-def test_add_labels_400_is_not_permanent_rejection(
+def test_add_labels_failure_still_counts_as_already_had(
     mock_find, mock_import, mock_add
 ):
     result = _deliver_to_gmail_destinations(
@@ -145,7 +145,8 @@ def test_add_labels_400_is_not_permanent_rejection(
         explicit_label_names=["Projects"],
         explicit_label_ids_by_dest=[["Label_9"]],
     )
-    assert result.all_succeeded is False
+    assert result.all_succeeded is True
+    assert result.all_already_had is True
     assert result.permanent_rejection is False
     mock_import.assert_not_called()
     mock_add.assert_called_once()

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock, patch
+
+import imaplib
+import pytest
+
 from fetcher.junk_folder import (
+    find_junk_mailbox,
     mailbox_name_exists,
     parse_imaplib_list_response,
     resolve_junk_mailbox,
@@ -69,11 +75,25 @@ def test_empty_override_falls_through():
     assert resolve_junk_mailbox(folders, override="   ") == "Spam"
 
 
-def test_mailbox_name_exists_case_insensitive():
-    folders = [([], "/", "INBOX"), (["\\Junk"], "/", "Spam")]
+def test_mailbox_name_exists_exact_except_inbox():
+    folders = [([], "/", "INBOX"), (["\\Junk"], "/", "Spam"), ([], "/", "Work")]
     assert mailbox_name_exists(folders, "Spam") is True
-    assert mailbox_name_exists(folders, "spam") is True
+    assert mailbox_name_exists(folders, "spam") is False
+    assert mailbox_name_exists(folders, "Work") is True
+    assert mailbox_name_exists(folders, "work") is False
     assert mailbox_name_exists(folders, "Junk") is False
+    assert mailbox_name_exists(folders, "inbox") is True
+    assert mailbox_name_exists(folders, "INBOX") is True
+
+
+def test_find_junk_mailbox_propagates_list_failure():
+    conn = MagicMock()
+    with patch(
+        "fetcher.junk_folder.list_mailboxes",
+        side_effect=imaplib.IMAP4.error("LIST failed: NO"),
+    ):
+        with pytest.raises(imaplib.IMAP4.error, match="LIST failed"):
+            find_junk_mailbox(conn, override="Junk")
 
 
 def test_parse_unescapes_quoted_mailbox_name():
