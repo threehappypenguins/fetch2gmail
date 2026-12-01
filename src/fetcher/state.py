@@ -346,21 +346,42 @@ class StateStore:
         account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
         """True if any alias identity already has a delivery record for this hash."""
+        return self.get_delivered_gmail_id(
+            message_hash, destination_keys, account_id=account_id
+        ) is not None
+
+    def get_delivered_gmail_id(
+        self,
+        message_hash: str,
+        destination_keys: list[str] | set[str],
+        account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> str | None:
+        """
+        Return a stored Gmail message ID for this hash at any alias, if known.
+
+        Prefers a real Gmail ID over the placeholder 'already-present', then the
+        most recently written row among aliases for this mailbox.
+        """
         keys = [str(k).strip() for k in destination_keys if str(k).strip()]
         if not keys:
-            return False
+            return None
         self.connect()
         assert self._conn is not None
         placeholders = ",".join("?" * len(keys))
         row = self._conn.execute(
             f"""
-            SELECT 1 FROM hash_deliveries
+            SELECT gmail_message_id FROM hash_deliveries
             WHERE account_id = ? AND message_hash = ? AND destination_key IN ({placeholders})
+            ORDER BY
+                CASE WHEN gmail_message_id = 'already-present' THEN 1 ELSE 0 END,
+                datetime(created_at) DESC
             LIMIT 1
             """,
             (account_id, message_hash, *keys),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return None
+        return str(row[0]) if row[0] is not None else None
 
     def record_hash_delivery(
         self,
@@ -388,13 +409,29 @@ class StateStore:
         self.connect()
         assert self._conn is not None
         for destination_key in keys:
+            # Never downgrade a real Gmail ID to the "already-present" placeholder.
+            # Only refresh created_at when the stored ID is accepted/updated so
+            # get_delivered_gmail_id's "most recent real ID" ordering stays meaningful.
             self._conn.execute(
                 """
                 INSERT INTO hash_deliveries
                     (account_id, message_hash, destination_key, gmail_message_id, created_at)
                 VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
                 ON CONFLICT (account_id, message_hash, destination_key) DO UPDATE SET
-                    gmail_message_id = excluded.gmail_message_id
+                    gmail_message_id = CASE
+                        WHEN excluded.gmail_message_id = 'already-present'
+                             AND hash_deliveries.gmail_message_id IS NOT NULL
+                             AND hash_deliveries.gmail_message_id != 'already-present'
+                        THEN hash_deliveries.gmail_message_id
+                        ELSE excluded.gmail_message_id
+                    END,
+                    created_at = CASE
+                        WHEN excluded.gmail_message_id = 'already-present'
+                             AND hash_deliveries.gmail_message_id IS NOT NULL
+                             AND hash_deliveries.gmail_message_id != 'already-present'
+                        THEN hash_deliveries.created_at
+                        ELSE excluded.created_at
+                    END
                 """,
                 (account_id, message_hash, destination_key, gmail_message_id),
             )

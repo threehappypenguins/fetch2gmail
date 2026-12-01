@@ -5,6 +5,7 @@ config.json
 .ui_auth
 *.db
 state.db
+*.schema.lock
 credentials.json
 token*.json
 *.pem

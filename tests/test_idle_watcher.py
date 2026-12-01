@@ -9,7 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from fetcher.idle_watcher import (
+    _idle_refresh_from_settings,
     connection_identity,
+    effective_idle_refresh_minutes,
     idle_responses_indicate_new_mail,
     invoke_on_fetch,
     mailbox_has_unprocessed_uids,
@@ -50,6 +52,60 @@ def test_server_supports_idle(caps, expected):
 )
 def test_idle_responses_indicate_new_mail(responses, expected):
     assert idle_responses_indicate_new_mail(responses) is expected
+
+
+def test_effective_idle_refresh_capped_when_spam_checking():
+    assert (
+        effective_idle_refresh_minutes(25, 5, check_spam_folder=True) == 5
+    )
+    assert (
+        effective_idle_refresh_minutes(3, 5, check_spam_folder=True) == 3
+    )
+    assert (
+        effective_idle_refresh_minutes(25, 5, check_spam_folder=False) == 25
+    )
+    assert (
+        effective_idle_refresh_minutes(
+            25, 5, check_spam_folder=False, has_extra_folders=True
+        )
+        == 5
+    )
+
+
+def test_idle_refresh_from_settings_default_poll_fallback():
+    # Initial load: omitted poll uses documented default (5).
+    assert (
+        _idle_refresh_from_settings(
+            {
+                "idle_refresh_minutes": 25,
+                "check_spam_folder": True,
+            }
+        )
+        == 5
+    )
+    # Reload path: pass the live poll so a partial settings dict does not snap
+    # back to the documented default and desync IDLE capping.
+    assert (
+        _idle_refresh_from_settings(
+            {
+                "idle_refresh_minutes": 25,
+                "check_spam_folder": True,
+            },
+            default_poll=10,
+        )
+        == 10
+    )
+    assert (
+        _idle_refresh_from_settings(
+            {
+                "idle_refresh_minutes": 25,
+                "poll_interval_minutes": 7,
+                "check_spam_folder": True,
+            },
+            default_poll=10,
+        )
+        == 7
+    )
 
 
 def test_next_backoff_seconds_doubles_and_caps():

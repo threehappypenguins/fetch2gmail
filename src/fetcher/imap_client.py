@@ -9,12 +9,50 @@ IMAP over TLS (IMAPS) client.
 import hashlib
 import imaplib
 import logging
+import re
 import ssl
 import datetime
 from dataclasses import dataclass
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
+
+# IMAP ATOM-CHAR (RFC 3501): CHAR except atom-specials.
+# Exclude list-wildcards (% *) and "{" so SELECT/STATUS/COPY/MOVE get a quoted string.
+_IMAP_ATOM_RE = re.compile(r"^[\w.!#$&'+\-/=?^`}|~]+$", re.ASCII)
+# UIDPLUS COPYUID response code: [COPYUID uidvalidity from-set to-set]
+_COPYUID_RE = re.compile(
+    rb"\[COPYUID\s+(\d+)\s+([0-9:,]+)\s+([0-9:,]+)\]",
+    re.IGNORECASE,
+)
+
+
+def quote_mailbox(mailbox: str, *, utf8: bool = False) -> str:
+    """
+    Quote an IMAP mailbox name when required (e.g. \"Junk E-mail\").
+
+    Unquoted names with spaces make STATUS parse the second word as a status
+    item (servers return BAD \"Invalid status list\").
+
+    When utf8 is False (default IMAP), non-ASCII names are encoded as modified
+    UTF-7 before quoting. When utf8 is True (UTF8=ACCEPT), Unicode is quoted
+    as UTF-8.
+    """
+    from .imap_utf7_mailboxes import encode_mailbox_for_wire
+
+    name = (mailbox or "").strip()
+    if not name:
+        return '""'
+    if name.startswith('"') and name.endswith('"') and len(name) >= 2:
+        # Already quoted: assume caller supplied a wire-ready token.
+        return name
+    name = encode_mailbox_for_wire(name, utf8=utf8)
+    if not name:
+        return '""'
+    if _IMAP_ATOM_RE.fullmatch(name):
+        return name
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _extract_rfc822(parts: list | None) -> bytes:
@@ -93,7 +131,10 @@ def get_uid_validity(
         conn = imaplib.IMAP4(host, port=port)
     try:
         conn.login(username, password)
-        status = conn.status(mailbox, "(UIDVALIDITY)")
+        from .imap_utf7_mailboxes import enable_utf8_mailboxes
+
+        utf8 = enable_utf8_mailboxes(conn)
+        status = conn.status(quote_mailbox(mailbox, utf8=utf8), "(UIDVALIDITY)")
         uid_validity = int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
         return uid_validity
     finally:
@@ -145,10 +186,14 @@ def fetch_messages(
         else:
             conn = imaplib.IMAP4(host, port=port)
         conn.login(username, password)
+        from .imap_utf7_mailboxes import enable_utf8_mailboxes
+
+        utf8 = enable_utf8_mailboxes(conn)
         # Use read-only so the server does not set \Seen when we FETCH (preserves unread in Gmail).
-        conn.select(mailbox, readonly=True)
+        mb = quote_mailbox(mailbox, utf8=utf8)
+        conn.select(mb, readonly=True)
         # Get UIDVALIDITY for this mailbox
-        status = conn.status(mailbox, "(UIDVALIDITY)")
+        status = conn.status(mb, "(UIDVALIDITY)")
         # e.g. STATUS INBOX (UIDVALIDITY 12345)
         uid_validity = int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
         # Search UIDs > last_processed_uid (all if last_processed_uid is None) and optionally SINCE date.
@@ -249,6 +294,11 @@ class ImapImportSession:
         self.use_ssl = use_ssl
         self._conn: imaplib.IMAP4 | None = None
         self._readonly: bool | None = None
+        self._listed: list | None = None
+        self._supports_move: bool | None = None
+        self._supports_uidplus: bool | None = None
+        self._capability_blob: bytes | None = None
+        self._utf8: bool = False
 
     def __enter__(self) -> "ImapImportSession":
         ssl_context = ssl.create_default_context() if self.use_ssl else None
@@ -259,6 +309,9 @@ class ImapImportSession:
         else:
             self._conn = imaplib.IMAP4(self.host, port=self.port)
         self._conn.login(self.username, self.password)
+        from .imap_utf7_mailboxes import enable_utf8_mailboxes
+
+        self._utf8 = enable_utf8_mailboxes(self._conn)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -268,6 +321,11 @@ class ImapImportSession:
         conn = self._conn
         self._conn = None
         self._readonly = None
+        self._listed = None
+        self._supports_move = None
+        self._supports_uidplus = None
+        self._capability_blob = None
+        self._utf8 = False
         if conn is None:
             return
         try:
@@ -280,16 +338,30 @@ class ImapImportSession:
             raise RuntimeError("IMAP session is closed")
         return self._conn
 
+    def _wire_mailbox(self, mailbox: str) -> str:
+        return quote_mailbox(mailbox, utf8=self._utf8)
+
+    def select_mailbox(self, mailbox: str) -> None:
+        """Switch the selected mailbox (forces re-SELECT on next search/fetch/delete)."""
+        self.mailbox = mailbox
+        self._readonly = None
+
     def _select(self, readonly: bool) -> None:
         conn = self._require_conn()
         if self._readonly is readonly:
             return
-        conn.select(self.mailbox, readonly=readonly)
+        conn.select(self._wire_mailbox(self.mailbox), readonly=readonly)
         self._readonly = readonly
+
+    def find_junk_mailbox(self, override: str | None = None) -> str | None:
+        """Resolve ISP junk/spam folder via override or LIST (SPECIAL-USE / name)."""
+        from .junk_folder import find_junk_mailbox as _find
+
+        return _find(self._require_conn(), override=override, utf8=self._utf8)
 
     def get_uid_validity(self) -> int:
         conn = self._require_conn()
-        status = conn.status(self.mailbox, "(UIDVALIDITY)")
+        status = conn.status(self._wire_mailbox(self.mailbox), "(UIDVALIDITY)")
         return int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
 
     def search_uids(
@@ -326,11 +398,242 @@ class ImapImportSession:
             uid, uid_validity, raw, is_seen=_extract_flags_seen(parts)
         )
 
+    def mailbox_exists(self, name: str) -> bool:
+        """True if LIST contains this mailbox (INBOX CI; other names exact)."""
+        from .junk_folder import list_mailboxes, mailbox_name_exists
+
+        if self._listed is None:
+            self._listed = list_mailboxes(self._require_conn(), utf8=self._utf8)
+        return mailbox_name_exists(self._listed, name)
+
+    def _capabilities(self) -> bytes:
+        if self._capability_blob is not None:
+            return self._capability_blob
+        conn = self._require_conn()
+        try:
+            status, data = conn.capability()
+        except Exception:  # noqa: BLE001
+            self._capability_blob = b""
+            return self._capability_blob
+        blob = b" ".join(data or []) if status == "OK" else b""
+        if isinstance(blob, str):
+            blob = blob.encode("utf-8", errors="replace")
+        self._capability_blob = blob.upper()
+        return self._capability_blob
+
+    def _server_supports_move(self) -> bool:
+        if self._supports_move is not None:
+            return self._supports_move
+        self._supports_move = b"MOVE" in self._capabilities()
+        return self._supports_move
+
+    def _server_supports_uidplus(self) -> bool:
+        if self._supports_uidplus is not None:
+            return self._supports_uidplus
+        self._supports_uidplus = b"UIDPLUS" in self._capabilities()
+        return self._supports_uidplus
+
+    @staticmethod
+    def _parse_uid_set(uid_set: bytes | str) -> list[int]:
+        """Expand a simple IMAP UID set (comma-separated UIDs / ranges) to ints."""
+        text = uid_set.decode("ascii", errors="replace") if isinstance(uid_set, bytes) else str(uid_set)
+        out: list[int] = []
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                start_s, end_s = part.split(":", 1)
+                try:
+                    start_i, end_i = int(start_s), int(end_s)
+                except ValueError:
+                    continue
+                if start_i <= end_i:
+                    out.extend(range(start_i, end_i + 1))
+                else:
+                    out.extend(range(start_i, end_i - 1, -1))
+            else:
+                try:
+                    out.append(int(part))
+                except ValueError:
+                    continue
+        return out
+
+    @classmethod
+    def _parse_copyuid_dest_uids(cls, data: list | None) -> list[int]:
+        """Extract destination UIDs from a COPYUID response code, if present."""
+        if not data:
+            return []
+        for item in data:
+            if item is None:
+                continue
+            raw = item if isinstance(item, bytes) else str(item).encode("utf-8", errors="replace")
+            m = _COPYUID_RE.search(raw)
+            if m:
+                return cls._parse_uid_set(m.group(3))
+        return []
+
+    def _search_deleted_uids(self) -> list[int]:
+        """Return UIDs currently marked \\Deleted in the selected mailbox."""
+        conn = self._require_conn()
+        status, data = conn.uid("SEARCH", None, "DELETED")
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"SEARCH DELETED failed: {status}")
+        if not data or not data[0]:
+            return []
+        return [int(x) for x in data[0].split()]
+
+    def _clear_deleted_flag(self, uid: int) -> None:
+        """Best-effort clear \\Deleted so a failed expunge does not leave a latent delete."""
+        conn = self._require_conn()
+        try:
+            status, _data = conn.uid("STORE", str(uid), "-FLAGS", "\\Deleted")
+            if status != "OK":
+                logger.warning(
+                    "Could not clear \\Deleted on uid %s after failed expunge: %s",
+                    uid,
+                    status,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Could not clear \\Deleted on uid %s after failed expunge: %s",
+                uid,
+                e,
+            )
+
+    def _uid_expunge(self, uid: int) -> None:
+        """
+        Remove one already-\\Deleted UID without expunging unrelated messages.
+
+        On non-UIDPLUS servers, if other \\Deleted messages are present (or EXPUNGE
+        fails), clear \\Deleted on this uid before raising so a later mailbox
+        EXPUNGE/logout cannot silently delete a message we reported as failed.
+        """
+        conn = self._require_conn()
+        if self._server_supports_uidplus():
+            try:
+                status, _data = conn.uid("EXPUNGE", str(uid))
+            except Exception:
+                self._clear_deleted_flag(uid)
+                raise
+            if status != "OK":
+                self._clear_deleted_flag(uid)
+                raise imaplib.IMAP4.error(f"UID EXPUNGE of uid {uid} failed: {status}")
+            return
+        # No UIDPLUS: only safe to EXPUNGE when this UID is the sole \\Deleted.
+        try:
+            deleted = self._search_deleted_uids()
+        except Exception:
+            self._clear_deleted_flag(uid)
+            raise
+        if deleted and set(deleted) != {int(uid)}:
+            self._clear_deleted_flag(uid)
+            raise imaplib.IMAP4.error(
+                f"Cannot safely EXPUNGE uid {uid}: other \\Deleted messages "
+                f"present ({deleted}); server lacks UIDPLUS"
+            )
+        try:
+            status, _data = conn.expunge()
+        except Exception:
+            self._clear_deleted_flag(uid)
+            raise
+        if status != "OK":
+            self._clear_deleted_flag(uid)
+            raise imaplib.IMAP4.error(f"EXPUNGE of uid {uid} failed: {status}")
+
+    def _store_deleted_and_expunge(self, uid: int) -> None:
+        """
+        Mark uid \\Deleted then remove it without touching unrelated mail.
+
+        Without UIDPLUS, preflight SEARCH DELETED before setting the flag so a
+        safety failure does not leave the target flagged for a later EXPUNGE.
+        """
+        conn = self._require_conn()
+        if not self._server_supports_uidplus():
+            deleted = self._search_deleted_uids()
+            if deleted:
+                raise imaplib.IMAP4.error(
+                    f"Cannot safely EXPUNGE uid {uid}: other \\Deleted messages "
+                    f"present ({deleted}); server lacks UIDPLUS"
+                )
+        status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
+        self._uid_expunge(uid)
+
+    def _undo_copied_uids(self, dest_mailbox: str, dest_uids: list[int]) -> None:
+        """Best-effort delete of UIDs created by a COPY we need to roll back."""
+        if not dest_uids:
+            return
+        conn = self._require_conn()
+        source_mailbox = self.mailbox
+        try:
+            conn.select(self._wire_mailbox(dest_mailbox), readonly=False)
+            self._readonly = False
+            for dest_uid in dest_uids:
+                self._store_deleted_and_expunge(dest_uid)
+        finally:
+            # Reselect the source folder for the caller.
+            try:
+                conn.select(self._wire_mailbox(source_mailbox), readonly=False)
+                self._readonly = False
+            except Exception:  # noqa: BLE001
+                self._readonly = None
+
     def delete_uid(self, uid: int) -> None:
-        """STORE \\Deleted + EXPUNGE on this connection (writable select)."""
+        """STORE \\Deleted + UID-scoped expunge on this connection (writable select)."""
+        self._select(readonly=False)
+        self._store_deleted_and_expunge(uid)
+        # Still selected read-write; next fetch_uid/_select(True) will re-SELECT.
+
+    def move_uid(self, uid: int, dest_mailbox: str) -> None:
+        """
+        Move one UID to dest_mailbox.
+
+        Prefers atomic UID MOVE. Fallback is COPY + STORE \\Deleted + UID EXPUNGE
+        (or a sole-DELETED mailbox EXPUNGE when UIDPLUS is absent). If STORE fails
+        after COPY and COPYUID is available, the destination copy is removed so a
+        retry does not leave an extra duplicate.
+        """
         self._select(readonly=False)
         conn = self._require_conn()
-        conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
-        conn.expunge()
-        # Next fetch should use readonly again so \Seen is not set by FETCH.
-        self._readonly = None
+        dest = self._wire_mailbox(dest_mailbox)
+        if self._server_supports_move():
+            status, _data = conn.uid("MOVE", str(uid), dest)
+            if status == "OK":
+                # Mailbox remains selected read-write from _select above.
+                return
+            logger.warning(
+                "UID MOVE to %s failed (%s); falling back to COPY", dest_mailbox, status
+            )
+        status, copy_data = conn.uid("COPY", str(uid), dest)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"COPY to {dest_mailbox} failed: {status}")
+        dest_uids = self._parse_copyuid_dest_uids(copy_data)
+        if not dest_uids and self._server_supports_uidplus():
+            # Some servers put COPYUID only in untagged OK responses.
+            try:
+                dest_uids = self._parse_copyuid_dest_uids(conn.response("COPYUID")[1])
+            except Exception:  # noqa: BLE001
+                dest_uids = []
+        try:
+            self._store_deleted_and_expunge(uid)
+        except Exception as e:
+            if dest_uids:
+                try:
+                    self._undo_copied_uids(dest_mailbox, dest_uids)
+                except Exception as undo_err:  # noqa: BLE001
+                    logger.warning(
+                        "COPY to %s succeeded but source delete failed; could not "
+                        "undo destination UIDs %s: %s",
+                        dest_mailbox,
+                        dest_uids,
+                        undo_err,
+                    )
+            # Preserve STORE-specific wording when that step failed.
+            if "STORE \\Deleted" in str(e):
+                raise
+            raise imaplib.IMAP4.error(
+                f"Failed to remove source uid {uid} after COPY to {dest_mailbox}: {e}"
+            ) from e
+        # Mailbox remains selected read-write from _select above.

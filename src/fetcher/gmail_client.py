@@ -154,13 +154,35 @@ def _parse_date_from_raw(raw: bytes) -> str | None:
         return None
 
 
+# Gmail API system label names (IDs usually match). Matched case-insensitively.
+GMAIL_SYSTEM_LABEL_NAMES = frozenset(
+    {
+        "INBOX",
+        "SPAM",
+        "TRASH",
+        "UNREAD",
+        "STARRED",
+        "IMPORTANT",
+        "SENT",
+        "DRAFT",
+        "CHAT",
+        "CATEGORY_PERSONAL",
+        "CATEGORY_SOCIAL",
+        "CATEGORY_PROMOTIONS",
+        "CATEGORY_UPDATES",
+        "CATEGORY_FORUMS",
+    }
+)
+
+
 def _get_system_label_id(service: Any, user_id: str, name: str, fallback: str) -> str:
     """Return a system label ID (e.g. INBOX, UNREAD). Resolve from API in case it differs."""
+    want = name.upper()
     try:
         labels = service.users().labels().list(userId=user_id).execute()
         for lab in labels.get("labels", []):
-            if lab.get("type") == "system" and lab.get("name") == name:
-                return lab["id"]
+            if lab.get("type") == "system" and str(lab.get("name") or "").upper() == want:
+                return str(lab.get("id") or fallback)
     except Exception:  # noqa: BLE001
         pass
     return fallback
@@ -176,6 +198,34 @@ def get_unread_label_id(service: Any, user_id: str = "me") -> str:
     return _get_system_label_id(service, user_id, "UNREAD", "UNREAD")
 
 
+def get_spam_label_id(service: Any, user_id: str = "me") -> str:
+    """Return the SPAM system label ID so imports can land in Gmail Spam."""
+    return _get_system_label_id(service, user_id, "SPAM", "SPAM")
+
+
+def get_sent_label_id(service: Any, user_id: str = "me") -> str:
+    """Return the SENT system label ID."""
+    return _get_system_label_id(service, user_id, "SENT", "SENT")
+
+
+def is_gmail_system_label_name(name: str) -> bool:
+    """True if name matches a reserved Gmail system label (any case)."""
+    return str(name or "").strip().upper() in GMAIL_SYSTEM_LABEL_NAMES
+
+
+def is_permanent_gmail_rejection(exc: BaseException) -> bool:
+    """True when Gmail refused the message itself (HTTP 400), not a transient error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status = getattr(getattr(cur, "resp", None), "status", None)
+        if status == 400:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def import_message(
     service: Any,
     user_id: str,
@@ -185,12 +235,19 @@ def import_message(
     unread_label_id: str | None = None,
     mark_unread: bool = True,
     never_mark_spam: bool = True,
+    deliver_as_spam: bool = False,
+    spam_label_id: str | None = None,
+    explicit_labels: bool = False,
+    process_for_calendar: bool = True,
 ) -> str:
     """
     Import a single message using users.messages.import.
     Preserves original headers and sets internalDate when possible.
     If mark_unread is False (message was read on ISP), the message is imported as read.
     If never_mark_spam is True, ignore Gmail's spam classifier for this import.
+    If deliver_as_spam is True, apply SPAM and omit INBOX (ISP junk → Gmail Spam).
+    If explicit_labels is True, apply label_ids as given and do not add INBOX.
+    process_for_calendar is passed through to Gmail (calendar events from the message).
     Returns Gmail message ID.
     """
     raw = _normalize_from_header(raw)
@@ -198,11 +255,16 @@ def import_message(
     internal_date = _parse_date_from_raw(raw)
     if internal_date:
         body["internalDate"] = internal_date
-    inbox_id = inbox_label_id or get_inbox_label_id(service, user_id)
     unread_id = unread_label_id or get_unread_label_id(service, user_id)
     body["labelIds"] = list(label_ids) if label_ids else []
-    if inbox_id not in body["labelIds"]:
-        body["labelIds"].append(inbox_id)
+    if deliver_as_spam:
+        spam_id = spam_label_id or get_spam_label_id(service, user_id)
+        if spam_id not in body["labelIds"]:
+            body["labelIds"].append(spam_id)
+    elif not explicit_labels:
+        inbox_id = inbox_label_id or get_inbox_label_id(service, user_id)
+        if inbox_id not in body["labelIds"]:
+            body["labelIds"].append(inbox_id)
     if mark_unread and unread_id not in body["labelIds"]:
         body["labelIds"].append(unread_id)
 
@@ -211,6 +273,7 @@ def import_message(
             userId=user_id,
             body=body,
             neverMarkSpam=never_mark_spam,
+            processForCalendar=process_for_calendar,
         ).execute()
     )
     return msg["id"]
@@ -226,15 +289,17 @@ def _parse_message_id_from_raw(raw: bytes) -> str | None:
         return None
 
 
-def gmail_has_message_with_id(
+def find_gmail_message_id_by_rfc822(
     service: Any, user_id: str, rfc822_message_id: str
-) -> bool:
+) -> str | None:
     """
-    Return True if Gmail already has a message with the given RFC822 Message-ID
-    (checks the account, so we can skip re-importing). Used for copy-all deduplication.
+    Return the Gmail message ID for an RFC822 Message-ID, or None if absent.
+
+    Used for copy-all / cross-folder deduplication and for applying labels to an
+    already-imported message.
     """
     if not rfc822_message_id or not rfc822_message_id.strip():
-        return False
+        return None
     # Gmail search: rfc822msgid:<value>. Value may contain angle brackets; keep as-is.
     q = f"rfc822msgid:{rfc822_message_id.strip()}"
     try:
@@ -244,9 +309,45 @@ def gmail_has_message_with_id(
             .list(userId=user_id, q=q, maxResults=1)
             .execute()
         )
-        return bool(resp.get("messages"))
+        messages = resp.get("messages") or []
+        if not messages:
+            return None
+        mid = messages[0].get("id")
+        return str(mid) if mid else None
     except Exception:  # noqa: BLE001
-        return False
+        return None
+
+
+def gmail_has_message_with_id(
+    service: Any, user_id: str, rfc822_message_id: str
+) -> bool:
+    """
+    Return True if Gmail already has a message with the given RFC822 Message-ID
+    (checks the account, so we can skip re-importing). Used for copy-all deduplication.
+    """
+    return find_gmail_message_id_by_rfc822(service, user_id, rfc822_message_id) is not None
+
+
+def add_labels_to_message(
+    service: Any,
+    user_id: str,
+    gmail_message_id: str,
+    label_ids: list[str],
+) -> None:
+    """Add label IDs to an existing Gmail message (users.messages.modify)."""
+    ids = [str(x) for x in label_ids if str(x).strip()]
+    if not gmail_message_id or not ids:
+        return
+    _execute_with_backoff(
+        lambda: service.users()
+        .messages()
+        .modify(
+            userId=user_id,
+            id=gmail_message_id,
+            body={"addLabelIds": ids},
+        )
+        .execute()
+    )
 
 
 def _execute_with_backoff(request_fn, max_retries: int = 5):

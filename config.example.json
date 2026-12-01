@@ -10,6 +10,21 @@
       "use_ssl": true,
       "delete_after_import": true,
       "never_mark_spam": true,
+      "check_spam_folder": true,
+      "spam_mailbox": null,
+      "folder_defaults": {
+        "never_mark_spam": null,
+        "process_for_calendar": null,
+        "failed_mailbox": null,
+        "archive_mailbox": null
+      },
+      "spam_policy": {
+        "never_mark_spam": true,
+        "process_for_calendar": false,
+        "failed_mailbox": null,
+        "archive_mailbox": null
+      },
+      "extra_folders": [],
       "use_idle": true,
       "idle_refresh_minutes": 25,
       "gmail_token_paths": []
@@ -17,6 +32,7 @@
   ],
   "gmail_accounts": [
     {
+      "name": "Personal",
       "label": "ISP Mail",
       "credentials_path": "credentials.json",
       "token_path": "token.json"

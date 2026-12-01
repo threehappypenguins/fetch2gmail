@@ -43,6 +43,49 @@ _idle_suspend_counts: dict[str, int] = {}
 _idle_connection_held: dict[str, bool] = {}
 
 
+def effective_idle_refresh_minutes(
+    idle_refresh_minutes: int,
+    poll_interval_minutes: int,
+    *,
+    check_spam_folder: bool,
+    has_extra_folders: bool = False,
+) -> int:
+    """
+    Max minutes to sit in IDLE before a scheduled fetch.
+
+    When junk checking or extra folders are configured, cap at poll_interval so
+    those folders are drained even if the primary mailbox is quiet.
+    """
+    idle = max(1, int(idle_refresh_minutes))
+    if not check_spam_folder and not has_extra_folders:
+        return idle
+    poll = max(1, int(poll_interval_minutes))
+    return min(idle, poll)
+
+
+_DEFAULT_POLL_INTERVAL_MINUTES = 5
+_DEFAULT_IDLE_REFRESH_MINUTES = 25
+
+
+def _idle_refresh_from_settings(
+    settings: dict[str, Any],
+    *,
+    default_idle: int = _DEFAULT_IDLE_REFRESH_MINUTES,
+    default_poll: int = _DEFAULT_POLL_INTERVAL_MINUTES,
+) -> int:
+    """Compute effective IDLE refresh from a watcher settings dict."""
+    idle = max(1, int(settings.get("idle_refresh_minutes", default_idle)))
+    poll = max(1, int(settings.get("poll_interval_minutes", default_poll)))
+    check_spam = bool(settings.get("check_spam_folder", True))
+    extra = settings.get("extra_folders") or []
+    has_extra = bool(settings.get("has_extra_folders")) or (
+        isinstance(extra, list) and len(extra) > 0
+    )
+    return effective_idle_refresh_minutes(
+        idle, poll, check_spam_folder=check_spam, has_extra_folders=has_extra
+    )
+
+
 def _normalize_account_id(account_id: str | None) -> str:
     aid = (account_id or "").strip()
     return aid or _DEFAULT_IDLE_ACCOUNT
@@ -483,8 +526,15 @@ def watcher_loop(
         mailbox = settings.get("mailbox") or "INBOX"
         use_ssl = bool(settings.get("use_ssl", True))
         use_idle = bool(settings.get("use_idle", True))
-        idle_refresh_minutes = max(1, int(settings.get("idle_refresh_minutes", 25)))
-        poll_interval_minutes = max(1, int(settings.get("poll_interval_minutes", 5)))
+        poll_interval_minutes = max(
+            1,
+            int(
+                settings.get(
+                    "poll_interval_minutes", _DEFAULT_POLL_INTERVAL_MINUTES
+                )
+            ),
+        )
+        idle_refresh_minutes = _idle_refresh_from_settings(settings)
         idle_refresh_seconds = float(idle_refresh_minutes * 60)
         poll_interval_seconds = float(poll_interval_minutes * 60)
         account_id = _normalize_account_id(settings.get("account_id"))
@@ -553,15 +603,21 @@ def watcher_loop(
                                     account_id,
                                 )
                                 break
-                            idle_refresh_minutes = max(
+                            # Keep the in-use poll when a partial reload omits the key.
+                            poll_interval_minutes = max(
                                 1,
                                 int(
                                     refreshed.get(
-                                        "idle_refresh_minutes", idle_refresh_minutes
+                                        "poll_interval_minutes",
+                                        poll_interval_minutes,
                                     )
                                 ),
                             )
+                            idle_refresh_minutes = _idle_refresh_from_settings(
+                                refreshed, default_poll=poll_interval_minutes
+                            )
                             idle_refresh_seconds = float(idle_refresh_minutes * 60)
+                            poll_interval_seconds = float(poll_interval_minutes * 60)
                             host = refreshed["host"]
                             port = int(refreshed.get("port", 993))
                             username = refreshed["username"]
@@ -587,6 +643,7 @@ def watcher_loop(
 
                         def _idle_should_abort() -> bool:
                             nonlocal idle_refresh_minutes, idle_refresh_seconds
+                            nonlocal poll_interval_minutes, poll_interval_seconds
                             nonlocal no_idle_conn_id, leave_idle
                             if _idle_suspend_requested(account_id):
                                 leave_idle = True
@@ -594,15 +651,22 @@ def watcher_loop(
                             refreshed_inner = load_imap_settings()
                             if not refreshed_inner:
                                 return False
-                            idle_refresh_minutes = max(
+                            # Prefer the live poll interval when the reload omits
+                            # poll_interval_minutes (partial settings dict).
+                            poll_interval_minutes = max(
                                 1,
                                 int(
                                     refreshed_inner.get(
-                                        "idle_refresh_minutes", idle_refresh_minutes
+                                        "poll_interval_minutes",
+                                        poll_interval_minutes,
                                     )
                                 ),
                             )
+                            idle_refresh_minutes = _idle_refresh_from_settings(
+                                refreshed_inner, default_poll=poll_interval_minutes
+                            )
                             idle_refresh_seconds = float(idle_refresh_minutes * 60)
+                            poll_interval_seconds = float(poll_interval_minutes * 60)
                             if connection_identity(refreshed_inner) != idle_conn_id:
                                 logger.info(
                                     "IMAP connection settings changed [%s]; reconnecting IDLE watcher",
@@ -719,7 +783,12 @@ def watcher_loop(
                     return None
                 poll_interval_minutes = max(
                     1,
-                    int(refreshed.get("poll_interval_minutes", poll_interval_minutes)),
+                    int(
+                        refreshed.get(
+                            "poll_interval_minutes",
+                            poll_interval_minutes,
+                        )
+                    ),
                 )
                 poll_interval_seconds = float(poll_interval_minutes * 60)
                 new_conn_id = connection_identity(refreshed)
