@@ -9,12 +9,34 @@ IMAP over TLS (IMAPS) client.
 import hashlib
 import imaplib
 import logging
+import re
 import ssl
 import datetime
 from dataclasses import dataclass
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
+
+# IMAP "atom" chars that need no quoting (RFC 3501); spaces / specials must be quoted.
+_IMAP_ATOM_RE = re.compile(r"^[\w.!#$%&'*+\-/=?^`{}|~]+$", re.ASCII)
+
+
+def quote_mailbox(mailbox: str) -> str:
+    """
+    Quote an IMAP mailbox name when required (e.g. \"Junk E-mail\").
+
+    Unquoted names with spaces make STATUS parse the second word as a status
+    item (servers return BAD \"Invalid status list\").
+    """
+    name = (mailbox or "").strip()
+    if not name:
+        return '""'
+    if name.startswith('"') and name.endswith('"') and len(name) >= 2:
+        return name
+    if _IMAP_ATOM_RE.fullmatch(name):
+        return name
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _extract_rfc822(parts: list | None) -> bytes:
@@ -93,7 +115,7 @@ def get_uid_validity(
         conn = imaplib.IMAP4(host, port=port)
     try:
         conn.login(username, password)
-        status = conn.status(mailbox, "(UIDVALIDITY)")
+        status = conn.status(quote_mailbox(mailbox), "(UIDVALIDITY)")
         uid_validity = int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
         return uid_validity
     finally:
@@ -146,9 +168,10 @@ def fetch_messages(
             conn = imaplib.IMAP4(host, port=port)
         conn.login(username, password)
         # Use read-only so the server does not set \Seen when we FETCH (preserves unread in Gmail).
-        conn.select(mailbox, readonly=True)
+        mb = quote_mailbox(mailbox)
+        conn.select(mb, readonly=True)
         # Get UIDVALIDITY for this mailbox
-        status = conn.status(mailbox, "(UIDVALIDITY)")
+        status = conn.status(mb, "(UIDVALIDITY)")
         # e.g. STATUS INBOX (UIDVALIDITY 12345)
         uid_validity = int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
         # Search UIDs > last_processed_uid (all if last_processed_uid is None) and optionally SINCE date.
@@ -249,6 +272,8 @@ class ImapImportSession:
         self.use_ssl = use_ssl
         self._conn: imaplib.IMAP4 | None = None
         self._readonly: bool | None = None
+        self._listed: list | None = None
+        self._supports_move: bool | None = None
 
     def __enter__(self) -> "ImapImportSession":
         ssl_context = ssl.create_default_context() if self.use_ssl else None
@@ -268,6 +293,8 @@ class ImapImportSession:
         conn = self._conn
         self._conn = None
         self._readonly = None
+        self._listed = None
+        self._supports_move = None
         if conn is None:
             return
         try:
@@ -280,16 +307,27 @@ class ImapImportSession:
             raise RuntimeError("IMAP session is closed")
         return self._conn
 
+    def select_mailbox(self, mailbox: str) -> None:
+        """Switch the selected mailbox (forces re-SELECT on next search/fetch/delete)."""
+        self.mailbox = mailbox
+        self._readonly = None
+
     def _select(self, readonly: bool) -> None:
         conn = self._require_conn()
         if self._readonly is readonly:
             return
-        conn.select(self.mailbox, readonly=readonly)
+        conn.select(quote_mailbox(self.mailbox), readonly=readonly)
         self._readonly = readonly
+
+    def find_junk_mailbox(self, override: str | None = None) -> str | None:
+        """Resolve ISP junk/spam folder via override or LIST (SPECIAL-USE / name)."""
+        from .junk_folder import find_junk_mailbox as _find
+
+        return _find(self._require_conn(), override=override)
 
     def get_uid_validity(self) -> int:
         conn = self._require_conn()
-        status = conn.status(self.mailbox, "(UIDVALIDITY)")
+        status = conn.status(quote_mailbox(self.mailbox), "(UIDVALIDITY)")
         return int(status[1][0].decode().split("UIDVALIDITY")[1].strip(" ()"))
 
     def search_uids(
@@ -326,6 +364,29 @@ class ImapImportSession:
             uid, uid_validity, raw, is_seen=_extract_flags_seen(parts)
         )
 
+    def mailbox_exists(self, name: str) -> bool:
+        """True if LIST contains this mailbox (case-insensitive)."""
+        from .junk_folder import list_mailboxes, mailbox_name_exists
+
+        if self._listed is None:
+            self._listed = list_mailboxes(self._require_conn())
+        return mailbox_name_exists(self._listed, name)
+
+    def _server_supports_move(self) -> bool:
+        if self._supports_move is not None:
+            return self._supports_move
+        conn = self._require_conn()
+        try:
+            status, data = conn.capability()
+        except Exception:  # noqa: BLE001
+            self._supports_move = False
+            return False
+        blob = b" ".join(data or []) if status == "OK" else b""
+        if isinstance(blob, str):
+            blob = blob.encode("utf-8", errors="replace")
+        self._supports_move = b"MOVE" in blob.upper()
+        return self._supports_move
+
     def delete_uid(self, uid: int) -> None:
         """STORE \\Deleted + EXPUNGE on this connection (writable select)."""
         self._select(readonly=False)
@@ -333,4 +394,22 @@ class ImapImportSession:
         conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
         conn.expunge()
         # Next fetch should use readonly again so \Seen is not set by FETCH.
+        self._readonly = None
+
+    def move_uid(self, uid: int, dest_mailbox: str) -> None:
+        """Move one UID to dest_mailbox. UID MOVE, or COPY + delete + expunge."""
+        self._select(readonly=False)
+        conn = self._require_conn()
+        dest = quote_mailbox(dest_mailbox)
+        if self._server_supports_move():
+            status, _data = conn.uid("MOVE", str(uid), dest)
+            if status == "OK":
+                self._readonly = None
+                return
+            logger.warning("UID MOVE to %s failed (%s); falling back to COPY", dest_mailbox, status)
+        status, _data = conn.uid("COPY", str(uid), dest)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"COPY to {dest_mailbox} failed: {status}")
+        conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
+        conn.expunge()
         self._readonly = None

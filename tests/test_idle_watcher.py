@@ -10,6 +10,7 @@ import pytest
 
 from fetcher.idle_watcher import (
     connection_identity,
+    effective_idle_refresh_minutes,
     idle_responses_indicate_new_mail,
     invoke_on_fetch,
     mailbox_has_unprocessed_uids,
@@ -50,6 +51,24 @@ def test_server_supports_idle(caps, expected):
 )
 def test_idle_responses_indicate_new_mail(responses, expected):
     assert idle_responses_indicate_new_mail(responses) is expected
+
+
+def test_effective_idle_refresh_capped_when_spam_checking():
+    assert (
+        effective_idle_refresh_minutes(25, 5, check_spam_folder=True) == 5
+    )
+    assert (
+        effective_idle_refresh_minutes(3, 5, check_spam_folder=True) == 3
+    )
+    assert (
+        effective_idle_refresh_minutes(25, 5, check_spam_folder=False) == 25
+    )
+    assert (
+        effective_idle_refresh_minutes(
+            25, 5, check_spam_folder=False, has_extra_folders=True
+        )
+        == 5
+    )
 
 
 def test_next_backoff_seconds_doubles_and_caps():

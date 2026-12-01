@@ -16,7 +16,7 @@ from fetcher.state import StateStore
 
 def _ctx(*dest_keys: str):
     keys = list(dest_keys) if dest_keys else ["gmail:a@example.com"]
-    return (MagicMock(name="service"), "LBL", "INBOX", "UNREAD", keys)
+    return (MagicMock(name="service"), "LBL", "INBOX", "UNREAD", "SPAM", keys)
 
 
 RAW = b"From: a@example.com\r\nMessage-ID: <m1@example.com>\r\n\r\nbody"

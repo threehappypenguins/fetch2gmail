@@ -1,0 +1,307 @@
+"""Extra-folder drain, archive move, and permanent Gmail rejection."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock, patch
+
+from googleapiclient.errors import HttpError
+
+from fetcher.gmail_client import is_permanent_gmail_rejection
+from fetcher.imap_client import FetchedMessage, ImapImportSession
+from fetcher.run import _DeliverResult, _process_mailbox, run_once
+from fetcher.web_ui import _verify_configured_mailboxes
+
+
+RAW = b"From: a@example.com\r\nMessage-ID: <m@x>\r\n\r\nbody"
+
+
+def _http(status: int) -> HttpError:
+    resp = MagicMock()
+    resp.status = status
+    resp.reason = "err"
+    return HttpError(resp, b"{}")
+
+
+def test_http_400_is_permanent_and_503_is_not():
+    assert is_permanent_gmail_rejection(_http(400)) is True
+    assert is_permanent_gmail_rejection(_http(503)) is False
+
+
+def _account(**extra):
+    acct = {
+        "id": "isp1",
+        "host": "imap.example.com",
+        "username": "u",
+        "password": "p",
+        "mailbox": "INBOX",
+        "delete_after_import": True,
+        "check_spam_folder": True,
+        "never_mark_spam": True,
+    }
+    acct.update(extra)
+    return acct
+
+
+def _write_cfg(tmp_path, acct):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "imap_accounts": [acct],
+                "gmail_accounts": [{"token_path": "token.json"}],
+                "state": {"db_path": "state.db"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _ok_deliver():
+    return _DeliverResult(
+        first_gmail_id="gid",
+        all_succeeded=True,
+        any_imported=True,
+        all_already_had=False,
+        skip_entire_message=False,
+        message_id_header="<m@x>",
+    )
+
+
+def test_run_once_skips_extra_folder_that_matches_primary_and_does_not_drain_junk_twice(tmp_path):
+    cfg = _write_cfg(
+        tmp_path,
+        _account(
+            extra_folders=[{"mailbox": "INBOX", "labels": ["INBOX"]}],
+            check_spam_folder=True,
+        ),
+    )
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.find_junk_mailbox.return_value = "INBOX"
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    with (
+        patch("fetcher.run.ImapImportSession", return_value=mock_imap),
+        patch("fetcher.run._deliver_to_gmail_destinations", return_value=_ok_deliver()),
+    ):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    assert mock_imap.select_mailbox.call_count == 1
+    mock_imap.select_mailbox.assert_called_with("INBOX")
+
+
+def test_run_once_drains_extra_then_junk(tmp_path):
+    cfg = _write_cfg(
+        tmp_path,
+        _account(extra_folders=[{"mailbox": "Sent", "labels": ["INBOX", "Sent"]}]),
+    )
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.mailbox_exists.return_value = True
+    mock_imap.find_junk_mailbox.return_value = "Junk"
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    with patch("fetcher.run.ImapImportSession", return_value=mock_imap):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    assert [c.args[0] for c in mock_imap.select_mailbox.call_args_list] == [
+        "INBOX",
+        "Sent",
+        "Junk",
+    ]
+
+
+def test_archive_move_replaces_delete():
+    msg = FetchedMessage.from_raw(uid=3, uid_validity=1, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 1
+    imap.search_uids.return_value = [3]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=_ok_deliver()):
+        result, _ctx = _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), "L", "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=True,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=True,
+            archive_mailbox="Archive",
+        )
+    assert result.error is None
+    imap.move_uid.assert_called_once_with(3, "Archive")
+    imap.delete_uid.assert_not_called()
+    assert result.deleted == 1
+
+
+def test_permanent_rejection_moves_to_failed_and_advances_uid():
+    msg = FetchedMessage.from_raw(uid=9, uid_validity=4, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 4
+    imap.search_uids.return_value = [9]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    rejected = _DeliverResult(
+        first_gmail_id=None,
+        all_succeeded=False,
+        any_imported=False,
+        all_already_had=False,
+        skip_entire_message=False,
+        message_id_header="<m@x>",
+        permanent_rejection=True,
+    )
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=rejected):
+        result, _ctx = _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=True,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=True,
+            failed_mailbox="Failed",
+        )
+    assert result.error is None
+    imap.move_uid.assert_called_once_with(9, "Failed")
+    state.set_last_processed_uid.assert_called_once()
+
+
+def test_transient_failure_does_not_move():
+    msg = FetchedMessage.from_raw(uid=9, uid_validity=4, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 4
+    imap.search_uids.return_value = [9]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    rejected = _DeliverResult(
+        first_gmail_id=None,
+        all_succeeded=False,
+        any_imported=False,
+        all_already_had=False,
+        skip_entire_message=False,
+        message_id_header="<m@x>",
+        permanent_rejection=False,
+    )
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=rejected):
+        result, _ctx = _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=True,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=True,
+            failed_mailbox="Failed",
+        )
+    assert result.error
+    assert "Incomplete Gmail delivery" in result.error
+    imap.move_uid.assert_not_called()
+    state.set_last_processed_uid.assert_not_called()
+
+
+def test_delete_when_no_archive_mailbox():
+    msg = FetchedMessage.from_raw(uid=2, uid_validity=1, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 1
+    imap.search_uids.return_value = [2]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=_ok_deliver()):
+        _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=True,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=True,
+        )
+    imap.delete_uid.assert_called_once_with(2)
+    imap.move_uid.assert_not_called()
+
+
+def tmp_unused():
+    from pathlib import Path
+
+    return Path(".")
+
+
+def test_save_rejects_unknown_folder(monkeypatch):
+    class Sess:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def mailbox_exists(self, name):
+            return name != "Nope"
+
+    monkeypatch.setattr("fetcher.imap_client.ImapImportSession", lambda **kwargs: Sess())
+    try:
+        _verify_configured_mailboxes(
+            host="imap.example.com",
+            port=993,
+            username="u",
+            password="p",
+            imap_cfg={
+                "check_spam_folder": False,
+                "extra_folders": [{"mailbox": "Nope", "labels": ["INBOX"]}],
+            },
+        )
+    except ValueError as e:
+        assert "Nope" in str(e)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_move_uses_move_when_advertised():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_move = True
+    conn.uid.return_value = ("OK", [b""])
+    sess.move_uid(8, "Archive")
+    conn.uid.assert_called_with("MOVE", "8", "Archive")
+
+
+def test_move_falls_back_to_copy():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_move = False
+    conn.uid.return_value = ("OK", [b""])
+    sess.move_uid(8, "Archive")
+    kinds = [c.args[0] for c in conn.uid.call_args_list]
+    assert kinds == ["COPY", "STORE"]
+    conn.expunge.assert_called_once()

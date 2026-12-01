@@ -176,6 +176,24 @@ def get_unread_label_id(service: Any, user_id: str = "me") -> str:
     return _get_system_label_id(service, user_id, "UNREAD", "UNREAD")
 
 
+def get_spam_label_id(service: Any, user_id: str = "me") -> str:
+    """Return the SPAM system label ID so imports can land in Gmail Spam."""
+    return _get_system_label_id(service, user_id, "SPAM", "SPAM")
+
+
+def is_permanent_gmail_rejection(exc: BaseException) -> bool:
+    """True when Gmail refused the message itself (HTTP 400), not a transient error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status = getattr(getattr(cur, "resp", None), "status", None)
+        if status == 400:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def import_message(
     service: Any,
     user_id: str,
@@ -185,12 +203,19 @@ def import_message(
     unread_label_id: str | None = None,
     mark_unread: bool = True,
     never_mark_spam: bool = True,
+    deliver_as_spam: bool = False,
+    spam_label_id: str | None = None,
+    explicit_labels: bool = False,
+    process_for_calendar: bool = True,
 ) -> str:
     """
     Import a single message using users.messages.import.
     Preserves original headers and sets internalDate when possible.
     If mark_unread is False (message was read on ISP), the message is imported as read.
     If never_mark_spam is True, ignore Gmail's spam classifier for this import.
+    If deliver_as_spam is True, apply SPAM and omit INBOX (ISP junk → Gmail Spam).
+    If explicit_labels is True, apply label_ids as given and do not add INBOX.
+    process_for_calendar is passed through to Gmail (calendar events from the message).
     Returns Gmail message ID.
     """
     raw = _normalize_from_header(raw)
@@ -198,11 +223,16 @@ def import_message(
     internal_date = _parse_date_from_raw(raw)
     if internal_date:
         body["internalDate"] = internal_date
-    inbox_id = inbox_label_id or get_inbox_label_id(service, user_id)
     unread_id = unread_label_id or get_unread_label_id(service, user_id)
     body["labelIds"] = list(label_ids) if label_ids else []
-    if inbox_id not in body["labelIds"]:
-        body["labelIds"].append(inbox_id)
+    if deliver_as_spam:
+        spam_id = spam_label_id or get_spam_label_id(service, user_id)
+        if spam_id not in body["labelIds"]:
+            body["labelIds"].append(spam_id)
+    elif not explicit_labels:
+        inbox_id = inbox_label_id or get_inbox_label_id(service, user_id)
+        if inbox_id not in body["labelIds"]:
+            body["labelIds"].append(inbox_id)
     if mark_unread and unread_id not in body["labelIds"]:
         body["labelIds"].append(unread_id)
 
@@ -211,6 +241,7 @@ def import_message(
             userId=user_id,
             body=body,
             neverMarkSpam=never_mark_spam,
+            processForCalendar=process_for_calendar,
         ).execute()
     )
     return msg["id"]

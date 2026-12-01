@@ -4,6 +4,7 @@ Self-hosted email fetcher: **IMAP (ISP mailbox) → Gmail API import**. Replaces
 
 - Watches one or more ISP mailboxes via **IMAPS** (port 993), using **IMAP IDLE** for near-realtime delivery when the server supports it (falls back to polling otherwise).
 - Imports messages with **Gmail API** (not SMTP); applies a Gmail label, preserves headers and date. By default uses **`neverMarkSpam`** so Gmail’s spam classifier does not bury ISP→Gmail imports.
+- Also drains the ISP **Junk/Spam** folder (auto-detected via IMAP `SPECIAL-USE \Junk` or common names; optional `spam_mailbox` override) into **Gmail Spam**. IDLE stays on the primary mailbox; when junk checking is on, scheduled wakes use `min(idle_refresh_minutes, poll_interval_minutes)`.
 - Supports **multiple IMAP accounts in one process**, with optional **per-IMAP routing** to one or more Gmail accounts.
 - Deletes from ISP only after Gmail confirms import. **Idempotent** (UID + message hash).
 
@@ -181,9 +182,24 @@ Your Google OAuth client must use **Web application** (not Desktop) and have the
 
 Google does not allow redirect URIs that use an IP address. That is why the token must be obtained on a machine where the app can use localhost (Use case 1 steps 1–4 on a PC; Use case 2 on the same machine).
 
+### ISP Junk / Spam folder
+
+By default each fetch also drains the ISP junk folder into **Gmail Spam** (`check_spam_folder`, default `true`). The folder is auto-detected (`SPECIAL-USE \Junk`, then common names like `Junk` / `Spam` / `Bulk`). Set `spam_mailbox` to force a name, or set `check_spam_folder` to `false` to disable. Primary-mailbox `never_mark_spam` does not apply to this path.
+
+### Extra ISP folders
+
+`extra_folders` polls additional ISP folders on the same cycle (IDLE stays on the primary mailbox). Each entry has a mailbox name and `labels` (Gmail label names). `INBOX` and `SPAM` are system labels; any other name is created as a user label. Labels are applied as listed — `INBOX` is not added unless you include it.
+
+`folder_defaults` supplies never-mark-spam, process-for-calendar, a failed folder, and an archive folder when a folder leaves those blank. The account `never_mark_spam` checkbox still applies to the primary mailbox. `spam_policy` covers the auto-detected junk folder (defaults: never mark spam on, process for calendar off). Failed and archive names on junk fall through to `folder_defaults` when blank.
+
+- **Failed folder:** a message Gmail permanently rejects (HTTP 400, or no From/Sender/Reply-To) is moved there and is not retried. Transient errors stay in place and retry later. With no failed folder, a permanent rejection stops that folder and retries the same message next cycle.
+- **Archive folder:** after a successful import the message is moved there instead of being deleted. With no archive folder, `delete_after_import` is unchanged.
+
+When junk checking or extra folders are set, IDLE’s scheduled wake is `min(idle_refresh_minutes, poll_interval_minutes)`.
+
 ### IMAP IDLE and poll interval
 
-The background watcher in the web UI process prefers **IMAP IDLE** (RFC 2177) when the server advertises the `IDLE` capability. New mail can trigger an import immediately instead of waiting for the next poll.
+The background watcher in the web UI process prefers **IMAP IDLE** (RFC 2177) when the server advertises the `IDLE` capability. New mail can trigger an import immediately instead of waiting for the next poll. When junk checking or extra folders are configured, IDLE’s scheduled refresh is capped at the poll interval so those folders are drained even if the primary inbox is quiet.
 
 - **`imap.use_idle`** (default `true`): enable IDLE when supported. Disable to force polling.
 - **`imap.idle_refresh_minutes`** (default `25`): leave IDLE, send `NOOP`, and re-enter IDLE before the typical ~29-minute server timeout. Also enables TCP `SO_KEEPALIVE` and reconnects with exponential backoff on silent drops.

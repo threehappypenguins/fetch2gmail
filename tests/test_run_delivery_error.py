@@ -39,6 +39,7 @@ def test_run_once_returns_error_on_incomplete_gmail_delivery(tmp_path, monkeypat
     mock_imap.get_uid_validity.return_value = 1
     mock_imap.search_uids.return_value = [5]
     mock_imap.fetch_uid.return_value = msg
+    mock_imap.find_junk_mailbox.return_value = None
     mock_imap.__enter__.return_value = mock_imap
     mock_imap.__exit__.return_value = False
 
@@ -55,7 +56,7 @@ def test_run_once_returns_error_on_incomplete_gmail_delivery(tmp_path, monkeypat
         patch("fetcher.run.ImapImportSession", return_value=mock_imap),
         patch(
             "fetcher.run._build_gmail_contexts",
-            return_value=[(MagicMock(), None, "INBOX", "UNREAD", "token.json")],
+            return_value=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["token.json"])],
         ),
         patch(
             "fetcher.run._deliver_to_gmail_destinations",

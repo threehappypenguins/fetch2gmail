@@ -27,6 +27,7 @@ from .config import (
     get_config_path,
     get_gmail_accounts,
     get_gmail_destinations_for_imap,
+    get_imap_account,
     get_imap_accounts,
     load_config,
     effective_password_env,
@@ -55,6 +56,25 @@ _watcher_stop_events: dict[str, threading.Event] = {}
 _watcher_threads: dict[str, threading.Thread] = {}
 _watcher_supervisor_stop: threading.Event | None = None
 _watcher_supervisor_thread: threading.Thread | None = None
+# Per IMAP account_id: UI warning when junk/spam auto-detect finds no folder.
+_spam_folder_warnings: dict[str, str] = {}
+_spam_folder_warnings_lock = threading.Lock()
+
+
+def _record_spam_folder_warning(account_id: str, warning: str | None) -> None:
+    """Store or clear the spam-folder auto-detect warning for an IMAP account."""
+    aid = (account_id or DEFAULT_IMAP_ACCOUNT_ID).strip() or DEFAULT_IMAP_ACCOUNT_ID
+    with _spam_folder_warnings_lock:
+        if warning:
+            _spam_folder_warnings[aid] = warning
+        else:
+            _spam_folder_warnings.pop(aid, None)
+
+
+def _spam_folder_warning_for(account_id: str) -> str | None:
+    aid = (account_id or DEFAULT_IMAP_ACCOUNT_ID).strip() or DEFAULT_IMAP_ACCOUNT_ID
+    with _spam_folder_warnings_lock:
+        return _spam_folder_warnings.get(aid)
 
 
 def _fetch_lock_for(account_id: str) -> threading.Lock:
@@ -103,6 +123,9 @@ def _load_imap_settings_for_account(account_id: str) -> dict[str, Any] | None:
         "use_idle": bool(imap.get("use_idle", True)),
         "idle_refresh_minutes": max(1, int(imap.get("idle_refresh_minutes", 25))),
         "poll_interval_minutes": max(1, int(cfg.get("poll_interval_minutes", 5))),
+        "check_spam_folder": bool(imap.get("check_spam_folder", True)),
+        "spam_mailbox": (imap.get("spam_mailbox") or None),
+        "has_extra_folders": bool(imap.get("extra_folders")),
         "since_date": since_date,
         "state_db_path": str((cfg.get("state") or {}).get("db_path", "state.db")),
         "config_dir": str(path.resolve().parent),
@@ -154,6 +177,9 @@ def _watcher_on_fetch_for(account_id: str) -> bool:
         install_log_buffer()
         result = _run_once_locked(
             config_path=str(path), dry_run=False, account_id=account_id
+        )
+        _record_spam_folder_warning(
+            account_id, result.get("spam_folder_warning")  # type: ignore[arg-type]
         )
         if result.get("error"):
             logger.warning(
@@ -392,6 +418,105 @@ def _can_set_ui_password() -> bool:
 
 
 # Sanitized config for UI (no passwords)
+class FolderPolicyFields(BaseModel):
+    never_mark_spam: bool | None = None
+    process_for_calendar: bool | None = None
+    failed_mailbox: str | None = None
+    archive_mailbox: str | None = None
+
+
+class ExtraFolderFields(BaseModel):
+    mailbox: str = ""
+    labels: list[str] = []
+    never_mark_spam: bool | None = None
+    process_for_calendar: bool | None = None
+    failed_mailbox: str | None = None
+    archive_mailbox: str | None = None
+
+
+def _opt_mailbox(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _policy_from_cfg(raw: Any, *, junk: bool = False) -> FolderPolicyFields:
+    data = raw if isinstance(raw, dict) else {}
+    nms = data.get("never_mark_spam")
+    cal = data.get("process_for_calendar")
+    if junk and not isinstance(raw, dict):
+        nms, cal = True, False
+    return FolderPolicyFields(
+        never_mark_spam=None if nms is None else bool(nms),
+        process_for_calendar=None if cal is None else bool(cal),
+        failed_mailbox=_opt_mailbox(data.get("failed_mailbox")),
+        archive_mailbox=_opt_mailbox(data.get("archive_mailbox")),
+    )
+
+
+def _extra_folders_from_cfg(raw: Any) -> list[ExtraFolderFields]:
+    if not isinstance(raw, list):
+        return []
+    out: list[ExtraFolderFields] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        labels = item.get("labels") or []
+        if isinstance(labels, str):
+            label_list = [p.strip() for p in labels.split(",") if p.strip()]
+        elif isinstance(labels, list):
+            label_list = [str(x).strip() for x in labels if str(x).strip()]
+        else:
+            label_list = []
+        out.append(
+            ExtraFolderFields(
+                mailbox=str(item.get("mailbox") or "").strip(),
+                labels=label_list,
+                never_mark_spam=item.get("never_mark_spam")
+                if isinstance(item.get("never_mark_spam"), bool)
+                else None,
+                process_for_calendar=item.get("process_for_calendar")
+                if isinstance(item.get("process_for_calendar"), bool)
+                else None,
+                failed_mailbox=_opt_mailbox(item.get("failed_mailbox")),
+                archive_mailbox=_opt_mailbox(item.get("archive_mailbox")),
+            )
+        )
+    return [row for row in out if row.mailbox]
+
+
+def _dump_policy(policy: FolderPolicyFields | None) -> dict[str, Any]:
+    if policy is None:
+        policy = FolderPolicyFields()
+    return {
+        "never_mark_spam": policy.never_mark_spam,
+        "process_for_calendar": policy.process_for_calendar,
+        "failed_mailbox": _opt_mailbox(policy.failed_mailbox),
+        "archive_mailbox": _opt_mailbox(policy.archive_mailbox),
+    }
+
+
+def _dump_extra_folders(rows: list[ExtraFolderFields] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in rows or []:
+        mailbox = (row.mailbox or "").strip()
+        if not mailbox:
+            continue
+        labels = [str(x).strip() for x in (row.labels or []) if str(x).strip()]
+        out.append(
+            {
+                "mailbox": mailbox,
+                "labels": labels,
+                "never_mark_spam": row.never_mark_spam,
+                "process_for_calendar": row.process_for_calendar,
+                "failed_mailbox": _opt_mailbox(row.failed_mailbox),
+                "archive_mailbox": _opt_mailbox(row.archive_mailbox),
+            }
+        )
+    return out
+
+
 class ImapConfigSafe(BaseModel):
     host: str
     port: int
@@ -403,6 +528,8 @@ class ImapConfigSafe(BaseModel):
     use_idle: bool = True
     idle_refresh_minutes: int = 25
     never_mark_spam: bool = True
+    check_spam_folder: bool = True
+    spam_mailbox: str | None = None
 
 
 class ImapAccountSafe(BaseModel):
@@ -417,6 +544,16 @@ class ImapAccountSafe(BaseModel):
     use_idle: bool = True
     idle_refresh_minutes: int = 25
     never_mark_spam: bool = True
+    check_spam_folder: bool = True
+    spam_mailbox: str | None = None
+    process_for_calendar: bool | None = None
+    failed_mailbox: str | None = None
+    archive_mailbox: str | None = None
+    folder_defaults: FolderPolicyFields = FolderPolicyFields()
+    spam_policy: FolderPolicyFields = FolderPolicyFields(
+        never_mark_spam=True, process_for_calendar=False
+    )
+    extra_folders: list[ExtraFolderFields] = []
     password_env: str = "IMAP_PASSWORD"
     password_set: bool = False
     gmail_token_paths: list[str] = []
@@ -427,6 +564,7 @@ class GmailConfigSafe(BaseModel):
     label: str
     credentials_path: str
     token_path: str
+    name: str | None = None
 
 
 class GmailAccountSafe(BaseModel):
@@ -434,6 +572,7 @@ class GmailAccountSafe(BaseModel):
     label: str
     credentials_path: str
     token_path: str
+    name: str | None = None
 
 
 class UIConfigSafe(BaseModel):
@@ -458,7 +597,11 @@ class ConfigResponse(BaseModel):
 @app.get("/static/app.js", response_model=None)
 def static_app_js():
     """Serve app script as plain JS to avoid HTML-embedded script encoding issues."""
-    return RawResponse(content=_APP_JS.strip(), media_type="application/javascript")
+    return RawResponse(
+        content=_APP_JS.strip(),
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/setup/status")
@@ -598,6 +741,11 @@ def _imap_account_to_safe(acct: dict[str, Any]) -> ImapAccountSafe:
     paths = acct.get("gmail_token_paths") or []
     if not isinstance(paths, list):
         paths = []
+    raw_spam = acct.get("spam_mailbox")
+    if raw_spam in (None, ""):
+        spam_mailbox = None
+    else:
+        spam_mailbox = str(raw_spam).strip() or None
     return ImapAccountSafe(
         id=acct_id,
         host=acct.get("host", ""),
@@ -610,6 +758,16 @@ def _imap_account_to_safe(acct: dict[str, Any]) -> ImapAccountSafe:
         use_idle=bool(acct.get("use_idle", True)),
         idle_refresh_minutes=max(1, int(acct.get("idle_refresh_minutes", 25))),
         never_mark_spam=bool(acct.get("never_mark_spam", True)),
+        check_spam_folder=bool(acct.get("check_spam_folder", True)),
+        spam_mailbox=spam_mailbox,
+        process_for_calendar=acct.get("process_for_calendar")
+        if isinstance(acct.get("process_for_calendar"), bool)
+        else None,
+        failed_mailbox=_opt_mailbox(acct.get("failed_mailbox")),
+        archive_mailbox=_opt_mailbox(acct.get("archive_mailbox")),
+        folder_defaults=_policy_from_cfg(acct.get("folder_defaults")),
+        spam_policy=_policy_from_cfg(acct.get("spam_policy"), junk=True),
+        extra_folders=_extra_folders_from_cfg(acct.get("extra_folders")),
         password_env=str(password_env),
         password_set=_imap_account_password_set(acct),
         gmail_token_paths=[str(p) for p in paths if str(p).strip()],
@@ -643,6 +801,84 @@ def _verify_imap_credentials(
         raise ValueError(f"IMAP connection failed: {msg}") from e
     except OSError as e:
         raise ValueError(f"IMAP connection failed: {e}") from e
+
+
+def _verify_spam_mailbox_exists(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    spam_mailbox: str,
+    use_ssl: bool = True,
+) -> None:
+    """Raise ValueError if spam_mailbox is not present on the IMAP server."""
+    from .imap_client import ImapImportSession
+    from .run import spam_folder_override_missing_msg
+
+    name = (spam_mailbox or "").strip()
+    if not name:
+        return
+    try:
+        with ImapImportSession(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            mailbox="INBOX",
+            use_ssl=use_ssl,
+        ) as imap:
+            found = imap.find_junk_mailbox(override=name)
+    except imaplib.IMAP4.error as e:
+        raise ValueError(f"IMAP connection failed: {e}") from e
+    except OSError as e:
+        raise ValueError(f"IMAP connection failed: {e}") from e
+    if not found:
+        raise ValueError(spam_folder_override_missing_msg(name))
+
+
+def _verify_configured_mailboxes(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    imap_cfg: dict[str, Any],
+    use_ssl: bool = True,
+) -> None:
+    """Raise ValueError if a configured source, failed, or archive mailbox is missing."""
+    from .folder_policy import mailboxes_to_verify
+    from .imap_client import ImapImportSession
+    from .run import spam_folder_override_missing_msg
+
+    names = mailboxes_to_verify(imap_cfg)
+    if not names:
+        return
+    try:
+        with ImapImportSession(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            mailbox="INBOX",
+            use_ssl=use_ssl,
+        ) as imap:
+            present = {name: imap.mailbox_exists(name) for name in names}
+    except imaplib.IMAP4.error as e:
+        raise ValueError(f"IMAP connection failed: {e}") from e
+    except OSError as e:
+        raise ValueError(f"IMAP connection failed: {e}") from e
+    spam_name = (imap_cfg.get("spam_mailbox") or "").strip()
+    missing_msgs: list[str] = []
+    for name in names:
+        if present.get(name):
+            continue
+        if spam_name and name.lower() == spam_name.lower():
+            missing_msgs.append(spam_folder_override_missing_msg(name))
+        else:
+            missing_msgs.append(
+                f"ISP folder {name!r} not found. Fix the folder name, then Save."
+            )
+    if missing_msgs:
+        raise ValueError(" ".join(missing_msgs))
 
 
 @app.get("/api/gmail/email")
@@ -731,12 +967,18 @@ def api_config(request: Request) -> ConfigResponse:
     token_path = gmail.get("token_path", "token.json")
     gmail_accounts_safe: list[GmailAccountSafe] = []
     for acct in gmail_accounts:
+        raw_name = acct.get("name")
+        if raw_name in (None, ""):
+            name = None
+        else:
+            name = str(raw_name).strip() or None
         gmail_accounts_safe.append(
             GmailAccountSafe(
                 use_label=acct.get("use_label") if "use_label" in acct else bool((acct.get("label") or "").strip()),
                 label=acct.get("label", "ISP Mail"),
                 credentials_path=acct.get("credentials_path", "credentials.json"),
                 token_path=acct.get("token_path", "token.json"),
+                name=name,
             )
         )
     return ConfigResponse(
@@ -751,6 +993,8 @@ def api_config(request: Request) -> ConfigResponse:
             use_idle=first.use_idle if first else True,
             idle_refresh_minutes=first.idle_refresh_minutes if first else 25,
             never_mark_spam=first.never_mark_spam if first else True,
+            check_spam_folder=first.check_spam_folder if first else True,
+            spam_mailbox=first.spam_mailbox if first else None,
         ),
         imap_accounts=imap_accounts_safe,
         gmail=GmailConfigSafe(
@@ -758,6 +1002,7 @@ def api_config(request: Request) -> ConfigResponse:
             label=gmail.get("label", "ISP Mail"),
             credentials_path=cred_path,
             token_path=token_path,
+            name=(gmail_accounts_safe[0].name if gmail_accounts_safe else None),
         ),
         gmail_accounts=gmail_accounts_safe,
         ui=UIConfigSafe(
@@ -786,6 +1031,14 @@ class ImapAccountUpdate(BaseModel):
     use_idle: bool = True
     idle_refresh_minutes: int = 25
     never_mark_spam: bool = True
+    check_spam_folder: bool = True
+    spam_mailbox: str | None = None
+    process_for_calendar: bool | None = None
+    failed_mailbox: str | None = None
+    archive_mailbox: str | None = None
+    folder_defaults: FolderPolicyFields | None = None
+    spam_policy: FolderPolicyFields | None = None
+    extra_folders: list[ExtraFolderFields] = []
     password: str | None = None  # stored in .env when provided
     gmail_token_paths: list[str] = []
 
@@ -867,6 +1120,8 @@ def api_setup(request: Request, body: SetupBody) -> dict[str, str]:
                 "use_ssl": body.imap_use_ssl,
                 "delete_after_import": body.delete_after_import,
                 "never_mark_spam": True,
+                "check_spam_folder": True,
+                "spam_mailbox": None,
                 "use_idle": True,
                 "idle_refresh_minutes": 25,
                 "gmail_token_paths": [],
@@ -923,6 +1178,7 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                 "label": a.label,
                 "credentials_path": a.credentials_path,
                 "token_path": a.token_path,
+                "name": (a.name or "").strip() or None,
             }
             for a in update.gmail_accounts
         ]
@@ -997,11 +1253,27 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                 "use_ssl": bool(acct.use_ssl),
                 "delete_after_import": bool(acct.delete_after_import),
                 "never_mark_spam": bool(acct.never_mark_spam),
+                "check_spam_folder": bool(acct.check_spam_folder),
+                "spam_mailbox": (acct.spam_mailbox or "").strip() or None,
+                "process_for_calendar": acct.process_for_calendar,
+                "failed_mailbox": _opt_mailbox(acct.failed_mailbox),
+                "archive_mailbox": _opt_mailbox(acct.archive_mailbox),
+                "folder_defaults": _dump_policy(acct.folder_defaults),
+                "spam_policy": _dump_policy(acct.spam_policy)
+                if acct.spam_policy is not None
+                else {
+                    "never_mark_spam": True,
+                    "process_for_calendar": False,
+                    "failed_mailbox": None,
+                    "archive_mailbox": None,
+                },
+                "extra_folders": _dump_extra_folders(acct.extra_folders),
                 "use_idle": bool(acct.use_idle),
                 "idle_refresh_minutes": max(1, int(acct.idle_refresh_minutes)),
                 "since_date": acct.since_date or None,
                 "gmail_token_paths": [p for p in (acct.gmail_token_paths or []) if str(p).strip()],
             }
+            verify_password: str | None = None
             if acct.password:
                 try:
                     _verify_imap_credentials(
@@ -1016,10 +1288,39 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                     raise HTTPException(status_code=400, detail=f"[{acct_id}] {e}") from e
                 # Queue write; flush only after the entire update validates.
                 pending_password_writes.append((password_env, acct.password))
+                verify_password = acct.password
             elif existing:
                 # Leave blank → keep prior credential fields (inline password and/or env key).
                 if existing.get("password") not in (None, ""):
                     entry["password"] = existing["password"]
+                try:
+                    resolved = load_config(path, resolve_password=True, account_id=acct_id)
+                    resolved_acct = get_imap_account(resolved, acct_id)
+                    verify_password = resolved_acct.get("password") or None
+                except Exception:  # noqa: BLE001
+                    verify_password = None
+            if verify_password:
+                try:
+                    _verify_configured_mailboxes(
+                        host=entry["host"],
+                        port=entry["port"],
+                        username=entry["username"],
+                        password=verify_password,
+                        imap_cfg=entry,
+                        use_ssl=entry["use_ssl"],
+                    )
+                except ValueError as e:
+                    msg = str(e)
+                    _record_spam_folder_warning(acct_id, msg)
+                    raise HTTPException(
+                        status_code=400,
+                        detail={
+                            "message": f"[{acct_id}] {msg}",
+                            "account_id": acct_id,
+                            "spam_folder_warning": msg,
+                        },
+                    ) from e
+                _record_spam_folder_warning(acct_id, None)
             new_accounts.append(entry)
         _validate_imap_accounts_routing(new_accounts, gmail_accounts)
         cfg["imap_accounts"] = new_accounts
@@ -1039,6 +1340,8 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                     "use_ssl": True,
                     "delete_after_import": True,
                     "never_mark_spam": True,
+                    "check_spam_folder": True,
+                    "spam_mailbox": None,
                     "use_idle": True,
                     "idle_refresh_minutes": 25,
                     "gmail_token_paths": [],
@@ -1281,9 +1584,13 @@ def api_fetch(
     try:
         path = str(_get_config_path())
         if account_id:
-            return _run_once_locked(
+            result = _run_once_locked(
                 config_path=path, dry_run=dry_run, account_id=account_id
             )
+            _record_spam_folder_warning(
+                account_id, result.get("spam_folder_warning")
+            )
+            return result
         # All accounts (each under its own fetch lock / IDLE pause)
         cfg = load_config(path, resolve_password=False)
         accounts = get_imap_accounts(cfg)
@@ -1306,6 +1613,7 @@ def api_fetch(
                 last_fetch_time = str(result["last_fetch_time"])
             if result.get("error"):
                 errors.append(f"{aid}: {result['error']}")
+            _record_spam_folder_warning(aid, result.get("spam_folder_warning"))
         return {
             "error": "; ".join(errors) if errors else None,
             "imported": totals["imported"],
@@ -1356,6 +1664,7 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             totals["deleted"] += int(result.get("deleted") or 0)
             if result.get("error"):
                 errors.append(f"{aid}: {result['error']}")
+            _record_spam_folder_warning(aid, result.get("spam_folder_warning"))
         out = {
             "error": "; ".join(errors) if errors else None,
             "imported": totals["imported"],
@@ -1404,17 +1713,17 @@ def api_status(request: Request) -> dict[str, Any]:
             aid = str(acct.get("id") or DEFAULT_IMAP_ACCOUNT_ID)
             mailbox = acct.get("mailbox", "INBOX")
             if aid in by_id:
-                accounts_out.append(by_id[aid])
+                entry = dict(by_id[aid])
             else:
                 row = state.get_last_fetch_time_any(mailbox, account_id=aid)
-                accounts_out.append(
-                    {
-                        "account_id": aid,
-                        "mailbox": mailbox,
-                        "last_fetch_time": row[0] if row else None,
-                        "uid_validity": row[1] if row else None,
-                    }
-                )
+                entry = {
+                    "account_id": aid,
+                    "mailbox": mailbox,
+                    "last_fetch_time": row[0] if row else None,
+                    "uid_validity": row[1] if row else None,
+                }
+            entry["spam_folder_warning"] = _spam_folder_warning_for(aid)
+            accounts_out.append(entry)
         state.close()
         latest = None
         for a in accounts_out:
@@ -1445,6 +1754,8 @@ _HTML_PAGE = """
     .status { color: #066; }
     .error { color: #c00; }
     .ok { color: #060; }
+    .imap-card-warn { border: 2px solid #c00 !important; background: #fff5f5; box-shadow: 0 0 0 1px #c00; }
+    .imap-warn-msg { color: #c00; font-weight: 500; margin: 0.5rem 0 0.25rem; }
     #setupWizard { display: none; }
     #dashboard { display: none; }
     #setPasswordWizard { display: none; }
@@ -1570,6 +1881,7 @@ _HTML_PAGE = """
     <p class="hint" style="font-size:0.85rem; color:#666; margin-top:0;">Used when IDLE is unavailable or disabled (shared across IMAP accounts).</p>
     <label>State DB path <input id="state_db" type="text"></label>
     <button type="button" id="btnSave">Save config</button>
+    <p id="saveMsg" class="status" style="margin-top:0.5rem;"></p>
   </section>
 
   <section>
@@ -1579,16 +1891,106 @@ _HTML_PAGE = """
   </section>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=extra-folders-2"></script>
 </body>
 </html>
 """
 
 _APP_JS = r"""
 (function() {
+  var _spamFolderWarnings = {};
+  // Keep save-time override errors until the next successful Save (status/fetch can clear server-side).
+  var _stickySpamFolderWarnings = {};
   const api = function(path) { return fetch(path).then(function(r) { if (r.status === 401) { location.href = '/'; throw new Error('Unauthorized'); } return r.ok ? r.json() : r.json().then(function(j) { return Promise.reject(j); }); }); };
   const put = function(path, body) { return fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(function(r) { if (r.status === 401) { location.href = '/'; throw new Error('Unauthorized'); } return r.ok ? r.json() : r.json().then(function(j) { return Promise.reject(j); }); }); };
   const del = function(path, body) { return fetch(path, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(function(r) { if (r.status === 401) { location.href = '/'; throw new Error('Unauthorized'); } return r.ok ? r.json() : r.json().then(function(j) { return Promise.reject(j); }); }); };
+  function formatApiDetail(e) {
+    if (!e) return 'request failed';
+    var d = e.detail;
+    if (typeof d === 'string') return d;
+    if (d && typeof d === 'object' && !Array.isArray(d)) {
+      if (typeof d.message === 'string') return d.message;
+      if (typeof d.detail === 'string') return d.detail;
+    }
+    if (Array.isArray(d)) {
+      return d.map(function(x) {
+        if (typeof x === 'string') return x;
+        if (x && x.msg) return x.msg;
+        return JSON.stringify(x);
+      }).join('; ');
+    }
+    return e.message || 'request failed';
+  }
+  function setStickySpamFolderWarning(accountId, msg) {
+    if (!accountId || !msg) return;
+    _stickySpamFolderWarnings[accountId] = msg;
+    _spamFolderWarnings[accountId] = msg;
+    paintSpamFolderWarningsOnCards();
+  }
+  function clearStickySpamFolderWarnings() {
+    _stickySpamFolderWarnings = {};
+  }
+  function applySpamFolderWarningFromError(e) {
+    var d = e && e.detail;
+    if (d && typeof d === 'object' && !Array.isArray(d) && d.account_id && d.spam_folder_warning) {
+      setStickySpamFolderWarning(d.account_id, d.spam_folder_warning);
+      return;
+    }
+    var msg = formatApiDetail(e);
+    var m = /^\[([^\]]+)\]\s*(.*)$/.exec(msg);
+    if (m) {
+      setStickySpamFolderWarning(m[1], m[2]);
+    }
+  }
+  function applySpamFolderWarningsFromAccounts(accounts) {
+    if (!accounts || !accounts.length) return;
+    for (var i = 0; i < accounts.length; i++) {
+      var a = accounts[i];
+      var id = a.account_id || a.id;
+      if (!id) continue;
+      if (a.spam_folder_warning) _spamFolderWarnings[id] = a.spam_folder_warning;
+      else if (_stickySpamFolderWarnings[id]) _spamFolderWarnings[id] = _stickySpamFolderWarnings[id];
+      else delete _spamFolderWarnings[id];
+    }
+    paintSpamFolderWarningsOnCards();
+  }
+  function paintSpamFolderWarningsOnCards() {
+    var wrap = document.getElementById('imapAccounts');
+    if (!wrap) return;
+    var cards = wrap.querySelectorAll('[data-imap-idx]');
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      var idEl = card.querySelector('[data-f="id"]');
+      var id = idEl ? idEl.value.trim() : (card.getAttribute('data-imap-id') || '');
+      var warn = id ? (_spamFolderWarnings[id] || '') : '';
+      var msg = card.querySelector('[data-spam-warn]');
+      var spamInput = card.querySelector('[data-f="spam_mailbox"]');
+      if (warn) {
+        card.classList.add('imap-card-warn');
+        if (!msg) {
+          msg = document.createElement('p');
+          msg.className = 'imap-warn-msg';
+          msg.setAttribute('data-spam-warn', '1');
+          var overrideLabel = null;
+          var labels = card.querySelectorAll('label');
+          for (var L = 0; L < labels.length; L++) {
+            if (labels[L].querySelector('[data-f="spam_mailbox"]')) { overrideLabel = labels[L]; break; }
+          }
+          if (overrideLabel && overrideLabel.parentNode) {
+            overrideLabel.parentNode.insertBefore(msg, overrideLabel);
+          } else {
+            card.appendChild(msg);
+          }
+        }
+        msg.textContent = warn;
+        if (spamInput) spamInput.style.borderColor = '#c00';
+      } else {
+        card.classList.remove('imap-card-warn');
+        if (msg) msg.remove();
+        if (spamInput) spamInput.style.borderColor = '';
+      }
+    }
+  }
 
   fetch('/api/setup/status').then(function(r) { return r.json(); }).then(function(st) {
     if (!st.credentials_exist) {
@@ -1630,6 +2032,8 @@ _APP_JS = r"""
         use_idle: c.imap.use_idle !== false,
         idle_refresh_minutes: c.imap.idle_refresh_minutes || 25,
         never_mark_spam: c.imap.never_mark_spam !== false,
+        check_spam_folder: c.imap.check_spam_folder !== false,
+        spam_mailbox: c.imap.spam_mailbox || null,
         password_set: !!c.imap_password_set,
         gmail_token_paths: []
       }];
@@ -1638,6 +2042,51 @@ _APP_JS = r"""
   }
   function esc(s) {
     return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+  function triSelect(value) {
+    var html = '<select data-pol="tri">';
+    html += '<option value=""' + (value == null ? ' selected' : '') + '>Default</option>';
+    html += '<option value="yes"' + (value === true ? ' selected' : '') + '>Yes</option>';
+    html += '<option value="no"' + (value === false ? ' selected' : '') + '>No</option>';
+    html += '</select>';
+    return html;
+  }
+  function junkBoolSelect(value, fallback) {
+    var on = value == null ? fallback : !!value;
+    return '<select data-pol="tri"><option value="yes"' + (on ? ' selected' : '') + '>Yes</option><option value="no"' + (!on ? ' selected' : '') + '>No</option></select>';
+  }
+  function readTri(el) {
+    if (!el || !el.value) return null;
+    return el.value === 'yes';
+  }
+  function policyFromScope(scope, junk) {
+    var tris = scope.querySelectorAll('select[data-pol="tri"]');
+    var nms = tris[0];
+    var cal = tris[1];
+    return {
+      never_mark_spam: junk ? (nms && nms.value === 'yes') : readTri(nms),
+      process_for_calendar: junk ? (cal ? cal.value === 'yes' : false) : readTri(cal),
+      failed_mailbox: (function() {
+        var el = scope.querySelector('[data-pol="failed_mailbox"]');
+        var v = el && el.value ? el.value.trim() : '';
+        return v || null;
+      })(),
+      archive_mailbox: (function() {
+        var el = scope.querySelector('[data-pol="archive_mailbox"]');
+        var v = el && el.value ? el.value.trim() : '';
+        return v || null;
+      })()
+    };
+  }
+  function policyFields(pol, junk, mailboxPlaceholder) {
+    pol = pol || {};
+    var place = mailboxPlaceholder || 'Account default';
+    var html = '';
+    html += '<label>Never mark spam ' + (junk ? junkBoolSelect(pol.never_mark_spam, true) : triSelect(pol.never_mark_spam)) + '</label>';
+    html += '<label>Process for calendar ' + (junk ? junkBoolSelect(pol.process_for_calendar, false) : triSelect(pol.process_for_calendar)) + '</label>';
+    html += '<label>Failed folder <input data-pol="failed_mailbox" type="text" value="' + esc(pol.failed_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
+    html += '<label>Archive folder <input data-pol="archive_mailbox" type="text" value="' + esc(pol.archive_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
+    return html;
   }
   function collectImapAccountsFromDom() {
     var wrap = document.getElementById('imapAccounts');
@@ -1656,6 +2105,7 @@ _APP_JS = r"""
       var sinceEl = card.querySelector('[data-f="since_date"]');
       var pwEl = card.querySelector('[data-f="password"]');
       var idleRefreshEl = card.querySelector('[data-f="idle_refresh_minutes"]');
+      var spamMailboxEl = card.querySelector('[data-f="spam_mailbox"]');
       var paths = [];
       var checks = card.querySelectorAll('[data-gmail-token]');
       for (var c = 0; c < checks.length; c++) {
@@ -1670,12 +2120,46 @@ _APP_JS = r"""
         use_ssl: !!(card.querySelector('[data-f="use_ssl"]') || {}).checked,
         delete_after_import: !!(card.querySelector('[data-f="delete_after_import"]') || {}).checked,
         never_mark_spam: !!(card.querySelector('[data-f="never_mark_spam"]') || {}).checked,
+        check_spam_folder: !!(card.querySelector('[data-f="check_spam_folder"]') || {}).checked,
+        spam_mailbox: spamMailboxEl && spamMailboxEl.value ? spamMailboxEl.value.trim() : null,
         use_idle: !!(card.querySelector('[data-f="use_idle"]') || {}).checked,
         idle_refresh_minutes: idleRefreshEl ? (parseInt(idleRefreshEl.value, 10) || 25) : 25,
         since_date: sinceEl && sinceEl.value ? sinceEl.value : null,
         password: pwEl && pwEl.value ? pwEl.value : null,
         password_set: !!prev.password_set,
-        gmail_token_paths: paths
+        gmail_token_paths: paths,
+        process_for_calendar: prev.process_for_calendar == null ? null : prev.process_for_calendar,
+        failed_mailbox: prev.failed_mailbox || null,
+        archive_mailbox: prev.archive_mailbox || null,
+        folder_defaults: (function() {
+          var el = card.querySelector('[data-folder-defaults]');
+          return el ? policyFromScope(el, true) : (prev.folder_defaults || null);
+        })(),
+        spam_policy: (function() {
+          var el = card.querySelector('[data-spam-policy]');
+          return el ? policyFromScope(el, true) : (prev.spam_policy || null);
+        })(),
+        extra_folders: (function() {
+          var rows = card.querySelectorAll('[data-extra-row]');
+          var list = [];
+          for (var er = 0; er < rows.length; er++) {
+            var row = rows[er];
+            var mb = row.querySelector('[data-extra="mailbox"]');
+            var lb = row.querySelector('[data-extra="labels"]');
+            var name = mb && mb.value ? mb.value.trim() : '';
+            var labels = [];
+            var rawLabels = lb && lb.value ? lb.value.split(',') : [];
+            for (var li = 0; li < rawLabels.length; li++) {
+              var part = rawLabels[li].trim();
+              if (part) labels.push(part);
+            }
+            var pol = policyFromScope(row, false);
+            pol.mailbox = name;
+            pol.labels = labels;
+            list.push(pol);
+          }
+          return list;
+        })()
       });
     }
     return out;
@@ -1696,7 +2180,9 @@ _APP_JS = r"""
       var paths = a.gmail_token_paths || [];
       var allSelected = !paths.length;
       for (var p = 0; p < paths.length; p++) selected[paths[p]] = true;
-      html += '<div data-imap-idx="' + i + '" style="border:1px solid #e5e5e5; padding:0.75rem; margin:0.75rem 0; border-radius:4px;">';
+      var spamWarn = (a.id && _spamFolderWarnings[a.id]) ? _spamFolderWarnings[a.id] : '';
+      var cardClass = spamWarn ? ' imap-card-warn' : '';
+      html += '<div data-imap-idx="' + i + '" data-imap-id="' + esc(a.id || '') + '" class="' + cardClass.trim() + '" style="border:1px solid #e5e5e5; padding:0.75rem; margin:0.75rem 0; border-radius:4px;">';
       html += '<div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">';
       html += '<strong>IMAP #' + (i + 1) + '</strong>';
       html += ( _imapAccountsState.length > 1 ? '<button type="button" data-idel="' + i + '">Remove</button>' : '' );
@@ -1712,8 +2198,48 @@ _APP_JS = r"""
       html += '<label>Only fetch on or after <input data-f="since_date" type="date" value="' + esc(a.since_date || '') + '"></label>';
       html += '<label style="margin-top:0.5rem;"><input type="checkbox" data-f="delete_after_import"' + (a.delete_after_import !== false ? ' checked' : '') + '> Delete from ISP after import</label>';
       html += '<label><input type="checkbox" data-f="never_mark_spam"' + (a.never_mark_spam !== false ? ' checked' : '') + '> Never mark imported mail as spam</label>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Applies to the primary mailbox. Other folders use the settings in the sections below.</p>';
+      html += '<label><input type="checkbox" data-f="check_spam_folder"' + (a.check_spam_folder !== false ? ' checked' : '') + '> Also check ISP Junk/Spam folder</label>';
+      if (spamWarn) {
+        html += '<p class="imap-warn-msg" data-spam-warn="1">' + esc(spamWarn) + '</p>';
+      }
+      html += '<label>Spam mailbox override <input data-f="spam_mailbox" type="text" value="' + esc(a.spam_mailbox || '') + '" placeholder="Auto-detect (leave blank)"' + (spamWarn ? ' style="border-color:#c00"' : '') + '></label>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Leave blank to auto-detect via IMAP SPECIAL-USE \\Junk or common names (Junk, Spam, …).</p>';
+      html += '<div data-folder-defaults style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
+      html += '<strong>Folder defaults</strong>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Used when an extra folder leaves a setting blank. Primary never-mark-spam stays the checkbox above. Primary calendar, failed, and archive use these values. Junk uses its own Yes/No below.</p>';
+      var fd = a.folder_defaults || {};
+      html += policyFields({
+        never_mark_spam: fd.never_mark_spam == null ? (a.never_mark_spam !== false) : fd.never_mark_spam,
+        process_for_calendar: fd.process_for_calendar == null ? true : fd.process_for_calendar,
+        failed_mailbox: fd.failed_mailbox,
+        archive_mailbox: fd.archive_mailbox
+      }, true, 'None');
+      html += '</div>';
+      html += '<div data-spam-policy style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
+      html += '<strong>Junk / spam folder</strong>';
+      html += policyFields(a.spam_policy || { never_mark_spam: true, process_for_calendar: false }, true);
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0;">Failed = where to put a message Gmail will not accept. Archive = where to move a message after a successful import instead of deleting it.</p>';
+      html += '</div>';
+      html += '<div data-extra-folders style="margin:0.75rem 0;">';
+      html += '<strong>Extra ISP folders</strong>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">INBOX and SPAM are built-in Gmail labels. Other names become Gmail labels and are applied as listed. INBOX is not added unless you include it. Blank Yes/No means use the defaults above.</p>';
+      var extras = a.extra_folders || [];
+      for (var ef = 0; ef < extras.length; ef++) {
+        var ex = extras[ef] || {};
+        var labelText = (ex.labels || []).join(', ');
+        html += '<div data-extra-row style="border:1px solid #eee; padding:0.5rem; margin:0.4rem 0;">';
+        html += '<label>Folder <input data-extra="mailbox" type="text" value="' + esc(ex.mailbox || '') + '" placeholder="e.g. Sent"></label>';
+        html += '<label>Gmail labels <input data-extra="labels" type="text" value="' + esc(labelText) + '" placeholder="INBOX, Sent"></label>';
+        html += policyFields(ex, false);
+        html += '<button type="button" data-extra-del="' + i + ':' + ef + '">Remove folder</button>';
+        html += '</div>';
+      }
+      html += '<button type="button" data-extra-add="' + i + '">Add folder</button>';
+      html += '</div>';
       html += '<label><input type="checkbox" data-f="use_idle"' + (a.use_idle !== false ? ' checked' : '') + '> Use IMAP IDLE when supported</label>';
       html += '<label>IDLE refresh (minutes) <input data-f="idle_refresh_minutes" type="number" min="1" value="' + esc(a.idle_refresh_minutes || 25) + '"></label>';
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">When junk checking or extra folders are set, IDLE wakes at most every poll interval.</p>';
       html += '<div style="margin-top:0.75rem;"><strong>Gmail destinations</strong>';
       html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.25rem 0;">Unchecked = all Gmail accounts. Check specific tokens to route this IMAP account.</p>';
       if (!_gmailAccountsForRouting.length) {
@@ -1723,7 +2249,8 @@ _APP_JS = r"""
           var ga = _gmailAccountsForRouting[g];
           var tp = ga.token_path || 'token.json';
           var checked = allSelected || !!selected[tp];
-          html += '<label style="display:block;"><input type="checkbox" data-gmail-token="' + esc(tp) + '"' + (checked && !allSelected ? ' checked' : '') + '> ' + esc(ga.label || tp) + ' (<code>' + esc(tp) + '</code>)</label>';
+          var gName = (ga.name || ga.label || tp);
+          html += '<label style="display:block;"><input type="checkbox" data-gmail-token="' + esc(tp) + '"' + (checked && !allSelected ? ' checked' : '') + '> ' + esc(gName) + ' (<code>' + esc(tp) + '</code>)</label>';
         }
       }
       html += '</div></div>';
@@ -1736,6 +2263,31 @@ _APP_JS = r"""
         _imapAccountsState = collectImapAccountsFromDom();
         if (_imapAccountsState.length <= 1) return;
         _imapAccountsState.splice(idx, 1);
+        renderImapAccounts({ imap_accounts: _imapAccountsState, gmail_accounts: _gmailAccountsForRouting });
+      };
+    }
+    var addFolderBtns = wrap.querySelectorAll('button[data-extra-add]');
+    for (var af = 0; af < addFolderBtns.length; af++) {
+      addFolderBtns[af].onclick = function(ev) {
+        var idx = parseInt(ev.target.getAttribute('data-extra-add'), 10);
+        _imapAccountsState = collectImapAccountsFromDom();
+        var acct = _imapAccountsState[idx];
+        if (!acct) return;
+        if (!acct.extra_folders) acct.extra_folders = [];
+        acct.extra_folders.push({ mailbox: '', labels: [], never_mark_spam: null, process_for_calendar: null, failed_mailbox: null, archive_mailbox: null });
+        renderImapAccounts({ imap_accounts: _imapAccountsState, gmail_accounts: _gmailAccountsForRouting });
+      };
+    }
+    var delFolderBtns = wrap.querySelectorAll('button[data-extra-del]');
+    for (var df = 0; df < delFolderBtns.length; df++) {
+      delFolderBtns[df].onclick = function(ev) {
+        var parts = (ev.target.getAttribute('data-extra-del') || '').split(':');
+        var idx = parseInt(parts[0], 10);
+        var row = parseInt(parts[1], 10);
+        _imapAccountsState = collectImapAccountsFromDom();
+        var acct = _imapAccountsState[idx];
+        if (!acct || !acct.extra_folders) return;
+        acct.extra_folders.splice(row, 1);
         renderImapAccounts({ imap_accounts: _imapAccountsState, gmail_accounts: _gmailAccountsForRouting });
       };
     }
@@ -1759,21 +2311,25 @@ _APP_JS = r"""
       }
       var html = '<div style=\"margin-top:0.5rem;\">';
       html += '<table style=\"width:100%; border-collapse:collapse;\">';
-      html += '<tr><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Account</th><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Token</th><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Gmail account</th><th></th></tr>';
+      html += '<tr><th style=\"text-align:left; font-weight:600; padding:4px 0;\">#</th><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Name</th><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Token</th><th style=\"text-align:left; font-weight:600; padding:4px 0;\">Gmail account</th><th></th></tr>';
       for (var j = 0; j < accounts.length; j++) {
         var a = accounts[j];
         var token = (a.token_path || '').replace(/</g,'&lt;').replace(/>/g,'&gt;');
         var email = emailByToken[a.token_path || ''] || '';
         var emailDisplay = email ? email.replace(/</g,'&lt;').replace(/>/g,'&gt;') : '(unknown)';
-        html += '<tr style=\"border-top:1px solid #eee;\">';
+        var tokenBase = (a.token_path || 'token.json').split(/[/\\\\]/).pop();
+        var effectiveName = (a.name || a.label || tokenBase || '');
+        var nameVal = String(effectiveName).replace(/&/g,'&amp;').replace(/\"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        html += '<tr style=\"border-top:1px solid #eee;\" data-gmail-idx=\"' + j + '\">';
         html += '<td style=\"padding:6px 0;\">#' + (j + 1) + (j === 0 ? ' (primary)' : '') + '</td>';
+        html += '<td style=\"padding:6px 0;\"><input data-g=\"name\" type=\"text\" value=\"' + nameVal + '\" placeholder=\"e.g. Personal\" style=\"width:10rem;\"></td>';
         html += '<td style=\"padding:6px 0;\"><code>' + token + '</code></td>';
         html += '<td style=\"padding:6px 0; white-space:nowrap;\">' + emailDisplay + '</td>';
         html += '<td style=\"padding:6px 0; text-align:right;\">' + (j === 0 ? '' : '<button type=\"button\" data-gdel=\"' + j + '\">Delete</button>') + '</td>';
         html += '</tr>';
       }
       html += '</table>';
-      html += '<p class=\"hint\" style=\"font-size:0.85rem; color:#666; margin:0.5rem 0 0;\">Deleting a secondary account also deletes its token file (e.g. <code>token2.json</code>).</p>';
+      html += '<p class=\"hint\" style=\"font-size:0.85rem; color:#666; margin:0.5rem 0 0;\">Name is shown under IMAP “Gmail destinations”. Click Save config after editing. Deleting a secondary account also deletes its token file (e.g. <code>token2.json</code>).</p>';
       html += '</div>';
       wrap.innerHTML = html;
       // Wire delete buttons
@@ -1908,6 +2464,7 @@ _APP_JS = r"""
       }
       document.getElementById('status').textContent = parts.join(' | ');
       document.getElementById('status').className = 'status';
+      applySpamFolderWarningsFromAccounts(s.accounts);
     }).catch(function(e) {
       document.getElementById('status').textContent = 'Status: ' + ((e.detail && e.detail.detail) ? e.detail.detail : e.message);
       document.getElementById('status').className = 'error';
@@ -1986,6 +2543,8 @@ _APP_JS = r"""
       return r.json();
     }).then(function(j) {
       document.getElementById('status').textContent = 'Imported: ' + j.imported + ', Deleted: ' + j.deleted + '.';
+      document.getElementById('status').className = 'status';
+      applySpamFolderWarningsFromAccounts(j.accounts || (j.account_id ? [j] : []));
       loadStatus(); loadLogs();
     }).catch(function(e) {
       document.getElementById('status').textContent = 'Error: ' + ((e.detail && e.detail.detail) ? e.detail.detail : e.message);
@@ -1999,7 +2558,9 @@ _APP_JS = r"""
       return r.json();
     }).then(function(j) {
       document.getElementById('status').textContent = 'Dry run: would import ' + j.imported + '.';
-      loadLogs();
+      document.getElementById('status').className = 'status';
+      applySpamFolderWarningsFromAccounts(j.accounts || (j.account_id ? [j] : []));
+      loadStatus(); loadLogs();
     }).catch(function(e) {
       document.getElementById('status').textContent = 'Error: ' + ((e.detail && e.detail.detail) ? e.detail.detail : e.message);
       document.getElementById('status').className = 'error';
@@ -2041,19 +2602,23 @@ _APP_JS = r"""
     document.getElementById('gmail_label_row').style.display = this.checked ? 'block' : 'none';
   };
   document.getElementById('btnSave').onclick = function() {
+    var saveMsg = document.getElementById('saveMsg');
     var imapAccounts = collectImapAccountsFromDom();
     if (!imapAccounts.length) {
       document.getElementById('status').textContent = 'Error: at least one IMAP account is required';
       document.getElementById('status').className = 'error';
+      if (saveMsg) { saveMsg.textContent = 'Error: at least one IMAP account is required'; saveMsg.className = 'error'; }
       return;
     }
     for (var i = 0; i < imapAccounts.length; i++) {
       if (!imapAccounts[i].id) {
         document.getElementById('status').textContent = 'Error: each IMAP account needs an id';
         document.getElementById('status').className = 'error';
+        if (saveMsg) { saveMsg.textContent = 'Error: each IMAP account needs an id'; saveMsg.className = 'error'; }
         return;
       }
     }
+    if (saveMsg) { saveMsg.textContent = 'Saving...'; saveMsg.className = 'status'; }
     var body = {
       imap_accounts: imapAccounts.map(function(a) {
         var entry = {
@@ -2065,6 +2630,14 @@ _APP_JS = r"""
           use_ssl: a.use_ssl,
           delete_after_import: a.delete_after_import,
           never_mark_spam: a.never_mark_spam,
+          check_spam_folder: a.check_spam_folder !== false,
+          spam_mailbox: a.spam_mailbox || null,
+          process_for_calendar: a.process_for_calendar == null ? null : a.process_for_calendar,
+          failed_mailbox: a.failed_mailbox || null,
+          archive_mailbox: a.archive_mailbox || null,
+          folder_defaults: a.folder_defaults || null,
+          spam_policy: a.spam_policy || null,
+          extra_folders: a.extra_folders || [],
           use_idle: a.use_idle,
           idle_refresh_minutes: a.idle_refresh_minutes,
           since_date: a.since_date,
@@ -2082,19 +2655,38 @@ _APP_JS = r"""
       var accounts = ensureGmailAccounts(c);
       var useLabel = document.getElementById('gmail_use_label').checked;
       var globalLabel = document.getElementById('gmail_label').value || 'ISP Mail';
+      var gWrap = document.getElementById('gmailAccounts');
+      var nameByIdx = {};
+      if (gWrap) {
+        var rows = gWrap.querySelectorAll('[data-gmail-idx]');
+        for (var r = 0; r < rows.length; r++) {
+          var idx = parseInt(rows[r].getAttribute('data-gmail-idx'), 10);
+          var nameEl = rows[r].querySelector('[data-g="name"]');
+          nameByIdx[idx] = nameEl && nameEl.value ? nameEl.value.trim() : '';
+        }
+      }
       for (var k = 0; k < accounts.length; k++) {
         accounts[k].use_label = useLabel;
         if (k === 0) accounts[k].label = globalLabel;
+        if (nameByIdx[k] !== undefined) {
+          accounts[k].name = nameByIdx[k] || null;
+        }
       }
       body.gmail_accounts = accounts;
       return put('/api/config', body);
     }).then(function() {
+      clearStickySpamFolderWarnings();
       document.getElementById('status').textContent = 'Config saved.';
       document.getElementById('status').className = 'status';
-      return loadConfig();
+      if (saveMsg) { saveMsg.textContent = 'Config saved.'; saveMsg.className = 'ok'; }
+      return loadConfig().then(function() { return loadStatus(); });
     }).catch(function(e) {
-      document.getElementById('status').textContent = 'Error: ' + (typeof e.detail === 'string' ? e.detail : (e.detail && e.detail.detail) || e.message || 'Save failed');
+      var detail = formatApiDetail(e);
+      document.getElementById('status').textContent = 'Error: ' + detail;
       document.getElementById('status').className = 'error';
+      if (saveMsg) { saveMsg.textContent = 'Error: ' + detail; saveMsg.className = 'error'; }
+      applySpamFolderWarningFromError(e);
+      loadLogs();
     });
   };
   var addImapBtn = document.getElementById('btnAddImapAccount');
@@ -2111,6 +2703,8 @@ _APP_JS = r"""
         use_ssl: true,
         delete_after_import: true,
         never_mark_spam: true,
+        check_spam_folder: true,
+        spam_mailbox: null,
         use_idle: true,
         idle_refresh_minutes: 25,
         since_date: null,
