@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 # IMAP ATOM-CHAR (RFC 3501): CHAR except atom-specials.
 # Exclude list-wildcards (% *) and "{" so SELECT/STATUS/COPY/MOVE get a quoted string.
 _IMAP_ATOM_RE = re.compile(r"^[\w.!#$&'+\-/=?^`}|~]+$", re.ASCII)
+# UIDPLUS COPYUID response code: [COPYUID uidvalidity from-set to-set]
+_COPYUID_RE = re.compile(
+    rb"\[COPYUID\s+(\d+)\s+([0-9:,]+)\s+([0-9:,]+)\]",
+    re.IGNORECASE,
+)
 
 
 def quote_mailbox(mailbox: str, *, utf8: bool = False) -> str:
@@ -291,6 +296,8 @@ class ImapImportSession:
         self._readonly: bool | None = None
         self._listed: list | None = None
         self._supports_move: bool | None = None
+        self._supports_uidplus: bool | None = None
+        self._capability_blob: bytes | None = None
         self._utf8: bool = False
 
     def __enter__(self) -> "ImapImportSession":
@@ -316,6 +323,8 @@ class ImapImportSession:
         self._readonly = None
         self._listed = None
         self._supports_move = None
+        self._supports_uidplus = None
+        self._capability_blob = None
         self._utf8 = False
         if conn is None:
             return
@@ -397,32 +406,141 @@ class ImapImportSession:
             self._listed = list_mailboxes(self._require_conn(), utf8=self._utf8)
         return mailbox_name_exists(self._listed, name)
 
-    def _server_supports_move(self) -> bool:
-        if self._supports_move is not None:
-            return self._supports_move
+    def _capabilities(self) -> bytes:
+        if self._capability_blob is not None:
+            return self._capability_blob
         conn = self._require_conn()
         try:
             status, data = conn.capability()
         except Exception:  # noqa: BLE001
-            self._supports_move = False
-            return False
+            self._capability_blob = b""
+            return self._capability_blob
         blob = b" ".join(data or []) if status == "OK" else b""
         if isinstance(blob, str):
             blob = blob.encode("utf-8", errors="replace")
-        self._supports_move = b"MOVE" in blob.upper()
+        self._capability_blob = blob.upper()
+        return self._capability_blob
+
+    def _server_supports_move(self) -> bool:
+        if self._supports_move is not None:
+            return self._supports_move
+        self._supports_move = b"MOVE" in self._capabilities()
         return self._supports_move
 
+    def _server_supports_uidplus(self) -> bool:
+        if self._supports_uidplus is not None:
+            return self._supports_uidplus
+        self._supports_uidplus = b"UIDPLUS" in self._capabilities()
+        return self._supports_uidplus
+
+    @staticmethod
+    def _parse_uid_set(uid_set: bytes | str) -> list[int]:
+        """Expand a simple IMAP UID set (comma-separated UIDs / ranges) to ints."""
+        text = uid_set.decode("ascii", errors="replace") if isinstance(uid_set, bytes) else str(uid_set)
+        out: list[int] = []
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                start_s, end_s = part.split(":", 1)
+                try:
+                    start_i, end_i = int(start_s), int(end_s)
+                except ValueError:
+                    continue
+                if start_i <= end_i:
+                    out.extend(range(start_i, end_i + 1))
+                else:
+                    out.extend(range(start_i, end_i - 1, -1))
+            else:
+                try:
+                    out.append(int(part))
+                except ValueError:
+                    continue
+        return out
+
+    @classmethod
+    def _parse_copyuid_dest_uids(cls, data: list | None) -> list[int]:
+        """Extract destination UIDs from a COPYUID response code, if present."""
+        if not data:
+            return []
+        for item in data:
+            if item is None:
+                continue
+            raw = item if isinstance(item, bytes) else str(item).encode("utf-8", errors="replace")
+            m = _COPYUID_RE.search(raw)
+            if m:
+                return cls._parse_uid_set(m.group(3))
+        return []
+
+    def _uid_expunge(self, uid: int) -> None:
+        """Remove one \\Deleted UID without expunging unrelated messages."""
+        conn = self._require_conn()
+        if self._server_supports_uidplus():
+            status, _data = conn.uid("EXPUNGE", str(uid))
+            if status != "OK":
+                raise imaplib.IMAP4.error(f"UID EXPUNGE of uid {uid} failed: {status}")
+            return
+        # No UIDPLUS: only safe to EXPUNGE when this UID is the sole \\Deleted.
+        status, data = conn.uid("SEARCH", None, "DELETED")
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"SEARCH DELETED failed: {status}")
+        deleted: list[int] = []
+        if data and data[0]:
+            deleted = [int(x) for x in data[0].split()]
+        if deleted and set(deleted) != {int(uid)}:
+            raise imaplib.IMAP4.error(
+                f"Cannot safely EXPUNGE uid {uid}: other \\Deleted messages "
+                f"present ({deleted}); server lacks UIDPLUS"
+            )
+        status, _data = conn.expunge()
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"EXPUNGE of uid {uid} failed: {status}")
+
+    def _undo_copied_uids(self, dest_mailbox: str, dest_uids: list[int]) -> None:
+        """Best-effort delete of UIDs created by a COPY we need to roll back."""
+        if not dest_uids:
+            return
+        conn = self._require_conn()
+        source_mailbox = self.mailbox
+        try:
+            conn.select(self._wire_mailbox(dest_mailbox), readonly=False)
+            self._readonly = False
+            for dest_uid in dest_uids:
+                status, _ = conn.uid("STORE", str(dest_uid), "+FLAGS", "\\Deleted")
+                if status != "OK":
+                    raise imaplib.IMAP4.error(
+                        f"STORE \\Deleted on copied uid {dest_uid} failed: {status}"
+                    )
+                self._uid_expunge(dest_uid)
+        finally:
+            # Reselect the source folder for the caller.
+            try:
+                conn.select(self._wire_mailbox(source_mailbox), readonly=False)
+                self._readonly = False
+            except Exception:  # noqa: BLE001
+                self._readonly = None
+
     def delete_uid(self, uid: int) -> None:
-        """STORE \\Deleted + EXPUNGE on this connection (writable select)."""
+        """STORE \\Deleted + UID-scoped expunge on this connection (writable select)."""
         self._select(readonly=False)
         conn = self._require_conn()
-        conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
-        conn.expunge()
+        status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
+        self._uid_expunge(uid)
         # Next fetch should use readonly again so \Seen is not set by FETCH.
         self._readonly = None
 
     def move_uid(self, uid: int, dest_mailbox: str) -> None:
-        """Move one UID to dest_mailbox. UID MOVE, or COPY + delete + expunge."""
+        """
+        Move one UID to dest_mailbox.
+
+        Prefers atomic UID MOVE. Fallback is COPY + STORE \\Deleted + UID EXPUNGE
+        (or a sole-DELETED mailbox EXPUNGE when UIDPLUS is absent). If STORE fails
+        after COPY and COPYUID is available, the destination copy is removed so a
+        retry does not leave an extra duplicate.
+        """
         self._select(readonly=False)
         conn = self._require_conn()
         dest = self._wire_mailbox(dest_mailbox)
@@ -431,14 +549,32 @@ class ImapImportSession:
             if status == "OK":
                 self._readonly = None
                 return
-            logger.warning("UID MOVE to %s failed (%s); falling back to COPY", dest_mailbox, status)
-        status, _data = conn.uid("COPY", str(uid), dest)
+            logger.warning(
+                "UID MOVE to %s failed (%s); falling back to COPY", dest_mailbox, status
+            )
+        status, copy_data = conn.uid("COPY", str(uid), dest)
         if status != "OK":
             raise imaplib.IMAP4.error(f"COPY to {dest_mailbox} failed: {status}")
+        dest_uids = self._parse_copyuid_dest_uids(copy_data)
+        if not dest_uids and self._server_supports_uidplus():
+            # Some servers put COPYUID only in untagged OK responses.
+            try:
+                dest_uids = self._parse_copyuid_dest_uids(conn.response("COPYUID")[1])
+            except Exception:  # noqa: BLE001
+                dest_uids = []
         status, _data = conn.uid("STORE", str(uid), "+FLAGS", "\\Deleted")
         if status != "OK":
+            if dest_uids:
+                try:
+                    self._undo_copied_uids(dest_mailbox, dest_uids)
+                except Exception as undo_err:  # noqa: BLE001
+                    logger.warning(
+                        "COPY to %s succeeded but STORE failed; could not undo "
+                        "destination UIDs %s: %s",
+                        dest_mailbox,
+                        dest_uids,
+                        undo_err,
+                    )
             raise imaplib.IMAP4.error(f"STORE \\Deleted on uid {uid} failed: {status}")
-        status, _data = conn.expunge()
-        if status != "OK":
-            raise imaplib.IMAP4.error(f"EXPUNGE after move of uid {uid} failed: {status}")
+        self._uid_expunge(uid)
         self._readonly = None

@@ -642,18 +642,23 @@ def test_move_uses_move_when_advertised():
     conn.uid.assert_called_with("MOVE", "8", "Archive")
 
 
-def test_move_falls_back_to_copy():
+def test_move_falls_back_to_copy_with_uid_expunge():
     sess = ImapImportSession("h", 993, "u", "p")
     conn = MagicMock()
     sess._conn = conn
     sess._readonly = False
     sess._supports_move = False
-    conn.uid.return_value = ("OK", [b""])
-    conn.expunge.return_value = ("OK", [None])
+    sess._supports_uidplus = True
+    conn.uid.side_effect = [
+        ("OK", [b"[COPYUID 1 8 99]"]),  # COPY
+        ("OK", [b""]),  # STORE
+        ("OK", [b""]),  # UID EXPUNGE
+    ]
     sess.move_uid(8, "Archive")
     kinds = [c.args[0] for c in conn.uid.call_args_list]
-    assert kinds == ["COPY", "STORE"]
-    conn.expunge.assert_called_once()
+    assert kinds == ["COPY", "STORE", "EXPUNGE"]
+    assert conn.uid.call_args_list[2].args[1] == "8"
+    conn.expunge.assert_not_called()
 
 
 def test_move_fallback_raises_when_store_fails():
@@ -662,6 +667,7 @@ def test_move_fallback_raises_when_store_fails():
     sess._conn = conn
     sess._readonly = False
     sess._supports_move = False
+    sess._supports_uidplus = True
     conn.uid.side_effect = [("OK", [b""]), ("NO", [b"denied"])]
     try:
         sess.move_uid(8, "Archive")
@@ -669,4 +675,49 @@ def test_move_fallback_raises_when_store_fails():
         assert "STORE" in str(e)
     else:
         raise AssertionError("expected STORE failure")
+    assert [c.args[0] for c in conn.uid.call_args_list] == ["COPY", "STORE"]
+    conn.expunge.assert_not_called()
+
+
+def test_move_fallback_undoes_copyuid_when_store_fails():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_move = False
+    sess._supports_uidplus = True
+    sess.mailbox = "INBOX"
+    conn.uid.side_effect = [
+        ("OK", [b"[COPYUID 1 8 42]"]),  # COPY
+        ("NO", [b"denied"]),  # STORE on source
+        ("OK", [b""]),  # STORE \\Deleted on dest copy
+        ("OK", [b""]),  # UID EXPUNGE dest copy
+    ]
+    conn.select.return_value = ("OK", [b"1"])
+    try:
+        sess.move_uid(8, "Archive")
+    except Exception as e:
+        assert "STORE" in str(e)
+    else:
+        raise AssertionError("expected STORE failure")
+    # Source STORE failed; dest copy 42 was deleted to avoid a retry duplicate.
+    assert ("STORE", "42", "+FLAGS", "\\Deleted") in [
+        c.args for c in conn.uid.call_args_list
+    ]
+    assert ("EXPUNGE", "42") in [c.args for c in conn.uid.call_args_list]
+
+
+def test_uid_expunge_without_uidplus_requires_sole_deleted():
+    sess = ImapImportSession("h", 993, "u", "p")
+    conn = MagicMock()
+    sess._conn = conn
+    sess._readonly = False
+    sess._supports_uidplus = False
+    conn.uid.return_value = ("OK", [b"8 9"])
+    try:
+        sess._uid_expunge(8)
+    except Exception as e:
+        assert "other" in str(e).lower() or "UIDPLUS" in str(e)
+    else:
+        raise AssertionError("expected unsafe EXPUNGE error")
     conn.expunge.assert_not_called()

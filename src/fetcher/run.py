@@ -459,30 +459,25 @@ def _deliver_to_gmail_destinations(
                         label_ids = _explicit_ids_for(
                             idx, service, inbox_label_id, spam_label_id
                         )
-                        # Best-effort labels on an already-delivered message.
-                        # Failure must not clear all_already_had / stop the folder
-                        # as an import error — treat as skip and keep draining.
+                        # Already in Gmail: label apply is best-effort. Do not set
+                        # import_attempted — a modify 400 must not quarantine mail
+                        # that was never (re)imported. Permanent modify failures
+                        # soft-skip like the unknown-ID path; 5xx stays incomplete.
+                        labels_applied = False
                         try:
                             add_labels_to_message(
                                 service, USER_ID, existing_gmail_id, label_ids
                             )
-                            logger.info(
-                                "%sApplied labels to existing uid=%s -> Gmail "
-                                "account %s id=%s [%s]",
-                                prefix,
-                                uid,
-                                idx + 1,
-                                existing_gmail_id,
-                                account_id,
-                            )
-                        except Exception as e:  # noqa: BLE001
+                            labels_applied = True
+                        except Exception as e:
+                            if not is_permanent_gmail_rejection(e):
+                                raise
                             logger.warning(
-                                "%sCould not apply labels to existing uid=%s "
-                                "Gmail account %s id=%s [%s]: %s",
+                                "%suid=%s already in Gmail account %s [%s] but "
+                                "label apply failed permanently; skipping: %s",
                                 prefix,
                                 uid,
                                 idx + 1,
-                                existing_gmail_id,
                                 account_id,
                                 e,
                             )
@@ -494,6 +489,16 @@ def _deliver_to_gmail_destinations(
                                 dest_keys,
                                 existing_gmail_id,
                                 account_id=account_id,
+                            )
+                        if labels_applied:
+                            logger.info(
+                                "%sApplied labels to existing uid=%s -> Gmail "
+                                "account %s id=%s [%s]",
+                                prefix,
+                                uid,
+                                idx + 1,
+                                existing_gmail_id,
+                                account_id,
                             )
                     else:
                         # Already delivered but no resolvable Gmail ID (e.g. state
@@ -654,6 +659,7 @@ def _process_mailbox(
     if label_cache is None:
         label_cache = _GmailLabelCache()
     explicit_label_ids_by_dest: list[list[str]] | None = None
+    label_pre_resolve_done = False
 
     try:
         result.uid_validity = imap.get_uid_validity()
@@ -722,10 +728,8 @@ def _process_mailbox(
                 result.fatal = True
                 return result, gmail_contexts
 
-        if (
-            explicit_label_names is not None
-            and explicit_label_ids_by_dest is None
-        ):
+        if explicit_label_names is not None and not label_pre_resolve_done:
+            label_pre_resolve_done = True
             try:
                 explicit_label_ids_by_dest = _resolve_explicit_label_ids_by_dest(
                     gmail_contexts,
@@ -733,15 +737,27 @@ def _process_mailbox(
                     cache=label_cache,
                 )
             except Exception as e:
-                # Label list/create failure is setup, not a message rejection.
-                logger.exception(
-                    "Gmail label setup failed [%s] mailbox=%s: %s",
+                # Permanent label setup errors still abort the mailbox. Transient
+                # API failures fall through with per-message resolve so one blip
+                # does not skip every UID for this run.
+                if is_permanent_gmail_rejection(e):
+                    logger.exception(
+                        "Gmail label setup failed [%s] mailbox=%s: %s",
+                        account_id,
+                        mailbox,
+                        e,
+                    )
+                    result.error = (
+                        f"Gmail label setup failed for mailbox={mailbox}: {e}"
+                    )
+                    return result, gmail_contexts
+                logger.warning(
+                    "Gmail label pre-resolve failed [%s] mailbox=%s; "
+                    "resolving labels per message: %s",
                     account_id,
                     mailbox,
                     e,
                 )
-                result.error = f"Gmail label setup failed for mailbox={mailbox}: {e}"
-                return result, gmail_contexts
 
         mark_unread = True if only_new else (not msg.is_seen)
         deliver = _deliver_to_gmail_destinations(

@@ -159,3 +159,133 @@ def test_failed_migration_rolls_back_uid_state_new(tmp_path: Path):
     assert store2.get_last_processed_uid("INBOX", 42, account_id=DEFAULT_ACCOUNT_ID) == 99
     assert "account_id" in store2._table_columns("uid_state")
     store2.close()
+
+
+def test_get_delivered_gmail_id_prefers_real_over_already_present(tmp_path: Path):
+    db = tmp_path / "state.db"
+    store = StateStore(db)
+    store.connect()
+    assert store._conn is not None
+    store._conn.execute(
+        """
+        INSERT INTO hash_deliveries
+            (account_id, message_hash, destination_key, gmail_message_id, created_at)
+        VALUES
+            ('isp1', 'h1', 'gmail:a@example.com', 'already-present', '2024-01-02 12:00:00'),
+            ('isp1', 'h1', 'oauth:fp', 'gid-real', '2024-01-01 12:00:00')
+        """
+    )
+    store._conn.commit()
+    assert (
+        store.get_delivered_gmail_id(
+            "h1",
+            ["gmail:a@example.com", "oauth:fp"],
+            account_id="isp1",
+        )
+        == "gid-real"
+    )
+    store.close()
+
+
+def test_get_delivered_gmail_id_prefers_most_recent_real_id(tmp_path: Path):
+    db = tmp_path / "state.db"
+    store = StateStore(db)
+    store.connect()
+    assert store._conn is not None
+    store._conn.execute(
+        """
+        INSERT INTO hash_deliveries
+            (account_id, message_hash, destination_key, gmail_message_id, created_at)
+        VALUES
+            ('isp1', 'h1', 'gmail:a@example.com', 'gid-old', '2024-01-01 12:00:00'),
+            ('isp1', 'h1', 'oauth:fp', 'gid-new', '2024-01-02 12:00:00')
+        """
+    )
+    store._conn.commit()
+    assert (
+        store.get_delivered_gmail_id(
+            "h1",
+            ["gmail:a@example.com", "oauth:fp"],
+            account_id="isp1",
+        )
+        == "gid-new"
+    )
+    store.close()
+
+
+def test_record_hash_delivery_aliases_bumps_created_at(tmp_path: Path):
+    db = tmp_path / "state.db"
+    store = StateStore(db)
+    store.record_hash_delivery("h1", "gmail:a@example.com", "gid-old", account_id="isp1")
+    store.connect()
+    assert store._conn is not None
+    store._conn.execute(
+        """
+        UPDATE hash_deliveries
+        SET created_at = '2024-01-01 12:00:00'
+        WHERE account_id = 'isp1' AND message_hash = 'h1'
+        """
+    )
+    store._conn.commit()
+    store.record_hash_delivery("h1", "gmail:a@example.com", "gid-new", account_id="isp1")
+    row = store._conn.execute(
+        """
+        SELECT gmail_message_id, created_at FROM hash_deliveries
+        WHERE account_id = 'isp1' AND message_hash = 'h1'
+          AND destination_key = 'gmail:a@example.com'
+        """
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "gid-new"
+    assert row[1] != "2024-01-01 12:00:00"
+    store.close()
+
+
+def test_record_hash_delivery_does_not_downgrade_real_id_to_already_present(
+    tmp_path: Path,
+):
+    """Placeholder upserts must not erase a stored real Gmail ID (or its timestamp)."""
+    db = tmp_path / "state.db"
+    store = StateStore(db)
+    store.record_hash_delivery_aliases(
+        "h1",
+        ["gmail:a@example.com", "oauth:fp"],
+        "gid-real",
+        account_id="isp1",
+    )
+    store.connect()
+    assert store._conn is not None
+    store._conn.execute(
+        """
+        UPDATE hash_deliveries
+        SET created_at = '2024-01-01 12:00:00'
+        WHERE account_id = 'isp1' AND message_hash = 'h1'
+        """
+    )
+    store._conn.commit()
+    store.record_hash_delivery_aliases(
+        "h1",
+        ["gmail:a@example.com", "oauth:fp"],
+        "already-present",
+        account_id="isp1",
+    )
+    assert (
+        store.get_delivered_gmail_id(
+            "h1",
+            ["gmail:a@example.com", "oauth:fp"],
+            account_id="isp1",
+        )
+        == "gid-real"
+    )
+    rows = store._conn.execute(
+        """
+        SELECT gmail_message_id, created_at FROM hash_deliveries
+        WHERE account_id = 'isp1' AND message_hash = 'h1'
+        ORDER BY destination_key
+        """
+    ).fetchall()
+    assert rows == [
+        ("gid-real", "2024-01-01 12:00:00"),
+        ("gid-real", "2024-01-01 12:00:00"),
+    ]
+    store.close()

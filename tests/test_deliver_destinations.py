@@ -128,12 +128,35 @@ def test_explicit_labels_applied_from_hash_delivery_id(
     store.close()
 
 
+@patch("fetcher.run.add_labels_to_message", side_effect=_http(503))
+@patch("fetcher.run.import_message")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value="gid-existing")
+def test_add_labels_transient_failure_is_incomplete_not_already_had(
+    mock_find, mock_import, mock_add
+):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=["Projects"],
+        explicit_label_ids_by_dest=[["Label_9"]],
+    )
+    assert result.all_succeeded is False
+    assert result.all_already_had is False
+    assert result.permanent_rejection is False
+    mock_import.assert_not_called()
+    mock_add.assert_called_once()
+
+
 @patch("fetcher.run.add_labels_to_message", side_effect=_http(400))
 @patch("fetcher.run.import_message")
 @patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value="gid-existing")
-def test_add_labels_failure_still_counts_as_already_had(
-    mock_find, mock_import, mock_add
-):
+def test_add_labels_400_on_already_present_soft_skips(mock_find, mock_import, mock_add):
+    """Already-in-Gmail + modify 400 must not quarantine; mail was never re-imported."""
     result = _deliver_to_gmail_destinations(
         gmail_contexts=[_ctx("gmail:a@example.com")],
         raw=RAW,
@@ -150,6 +173,140 @@ def test_add_labels_failure_still_counts_as_already_had(
     assert result.permanent_rejection is False
     mock_import.assert_not_called()
     mock_add.assert_called_once()
+
+
+@patch("fetcher.run.import_message", return_value="gid")
+@patch(
+    "fetcher.run._resolve_explicit_label_ids_by_dest",
+    side_effect=_http(503),
+)
+@patch(
+    "fetcher.run._ensure_label",
+    side_effect=lambda service, name, **kwargs: f"id:{name}",
+)
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_process_mailbox_continues_when_label_preresolve_is_transient(
+    mock_find, mock_ensure, mock_preresolve, mock_import
+):
+    from fetcher.imap_client import FetchedMessage
+    from fetcher.run import _process_mailbox
+
+    raw1 = b"From: a@example.com\r\nMessage-ID: <a1@example.com>\r\n\r\nbody"
+    raw2 = b"From: a@example.com\r\nMessage-ID: <a2@example.com>\r\n\r\nbody"
+    msg1 = FetchedMessage.from_raw(uid=1, uid_validity=1, raw=raw1)
+    msg2 = FetchedMessage.from_raw(uid=2, uid_validity=1, raw=raw2)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 1
+    imap.search_uids.return_value = [1, 2]
+    imap.fetch_uid.side_effect = [msg1, msg2]
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    state.get_delivered_gmail_id.return_value = None
+    result, _contexts = _process_mailbox(
+        imap=imap,
+        mailbox="Sent",
+        state=state,
+        account_id="isp1",
+        gmail_accounts=[],
+        config_dir=MagicMock(),
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        delete_after_import=False,
+        never_mark_spam=True,
+        since_date=None,
+        dry_run=False,
+        only_new=True,
+        explicit_label_names=["Projects"],
+    )
+    assert result.error is None
+    assert result.imported == 2
+    assert mock_preresolve.call_count == 1
+    assert mock_import.call_count == 2
+    assert mock_ensure.call_count >= 1
+
+
+@patch("fetcher.run.import_message")
+@patch(
+    "fetcher.run._resolve_explicit_label_ids_by_dest",
+    side_effect=_http(400),
+)
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_process_mailbox_stops_when_label_preresolve_is_permanent(
+    mock_find, mock_preresolve, mock_import
+):
+    from fetcher.imap_client import FetchedMessage
+    from fetcher.run import _process_mailbox
+
+    msg = FetchedMessage.from_raw(uid=1, uid_validity=1, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 1
+    imap.search_uids.return_value = [1, 2]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    result, _contexts = _process_mailbox(
+        imap=imap,
+        mailbox="Sent",
+        state=state,
+        account_id="isp1",
+        gmail_accounts=[],
+        config_dir=MagicMock(),
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        delete_after_import=False,
+        never_mark_spam=True,
+        since_date=None,
+        dry_run=False,
+        only_new=True,
+        explicit_label_names=["Bad/Label"],
+    )
+    assert result.error is not None
+    assert "label setup failed" in result.error
+    assert result.imported == 0
+    mock_import.assert_not_called()
+    mock_preresolve.assert_called_once()
+
+
+@patch("fetcher.run._remove_from_source")
+@patch("fetcher.run.add_labels_to_message", side_effect=_http(503))
+@patch(
+    "fetcher.run._ensure_label",
+    side_effect=lambda service, name, **kwargs: f"id:{name}",
+)
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value="gid-existing")
+def test_process_mailbox_keeps_source_when_label_apply_fails(
+    mock_find, mock_ensure, mock_add, mock_remove
+):
+    from fetcher.imap_client import FetchedMessage
+    from fetcher.run import _process_mailbox
+
+    msg = FetchedMessage.from_raw(uid=10, uid_validity=1, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 1
+    imap.search_uids.return_value = [10]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    result, _contexts = _process_mailbox(
+        imap=imap,
+        mailbox="Sent",
+        state=state,
+        account_id="isp1",
+        gmail_accounts=[],
+        config_dir=MagicMock(),
+        gmail_contexts=[_ctx("gmail:a@example.com")],
+        delete_after_import=True,
+        never_mark_spam=True,
+        since_date=None,
+        dry_run=False,
+        only_new=True,
+        archive_mailbox="Archive",
+        explicit_label_names=["Projects"],
+    )
+    assert result.error is not None
+    assert "Incomplete Gmail delivery" in result.error
+    mock_remove.assert_not_called()
+    state.set_last_processed_uid.assert_not_called()
+    imap.move_uid.assert_not_called()
+    imap.delete_uid.assert_not_called()
 
 
 @patch("fetcher.run.add_labels_to_message")
