@@ -113,7 +113,7 @@ def resolve_primary_policy(imap_cfg: dict[str, Any]) -> FolderPolicy:
         process_for_calendar=_first_bool(
             _optional_bool(imap_cfg.get("process_for_calendar")),
             _optional_bool(defaults.get("process_for_calendar")),
-            default=True,
+            default=False,
         ),
         failed_mailbox=_first_mailbox(
             _optional_mailbox(imap_cfg.get("failed_mailbox")),
@@ -142,7 +142,7 @@ def resolve_extra_folder_policy(
         process_for_calendar=_first_bool(
             folder.process_for_calendar,
             _optional_bool(defaults.get("process_for_calendar")),
-            default=True,
+            default=False,
         ),
         failed_mailbox=_first_mailbox(
             folder.failed_mailbox,

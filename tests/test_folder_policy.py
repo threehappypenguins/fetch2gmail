@@ -129,3 +129,84 @@ def test_configured_move_destinations_collects_primary_extra_and_junk():
         }
     )
     assert names == ["Failed", "Archive", "SentArchive", "JunkArchive"]
+
+
+def _extra(**overrides):
+    row = {"mailbox": "Sent", "labels": ["Sent"], **overrides}
+    return parse_extra_folders({"extra_folders": [row]})[0]
+
+
+def test_primary_calendar_defaults_to_false_when_unset():
+    assert resolve_primary_policy({}).process_for_calendar is False
+    assert resolve_primary_policy({"process_for_calendar": None}).process_for_calendar is False
+    assert (
+        resolve_primary_policy({"folder_defaults": {"process_for_calendar": None}}).process_for_calendar
+        is False
+    )
+
+
+def test_extra_folder_calendar_defaults_to_false_when_unset():
+    assert resolve_extra_folder_policy({}, _extra()).process_for_calendar is False
+    assert (
+        resolve_extra_folder_policy(
+            {"folder_defaults": {"process_for_calendar": None}}, _extra(process_for_calendar=None)
+        ).process_for_calendar
+        is False
+    )
+
+
+def test_explicit_true_calendar_is_honored():
+    assert resolve_primary_policy({"process_for_calendar": True}).process_for_calendar is True
+    assert (
+        resolve_primary_policy({"folder_defaults": {"process_for_calendar": True}}).process_for_calendar
+        is True
+    )
+    assert (
+        resolve_extra_folder_policy({}, _extra(process_for_calendar=True)).process_for_calendar is True
+    )
+    assert (
+        resolve_extra_folder_policy(
+            {"folder_defaults": {"process_for_calendar": True}}, _extra()
+        ).process_for_calendar
+        is True
+    )
+
+
+def test_junk_calendar_stays_false_by_default_and_ignores_folder_defaults():
+    assert resolve_junk_policy({}).process_for_calendar is False
+    assert (
+        resolve_junk_policy({"folder_defaults": {"process_for_calendar": True}}).process_for_calendar
+        is False
+    )
+    assert (
+        resolve_junk_policy({"spam_policy": {"process_for_calendar": True}}).process_for_calendar is True
+    )
+
+
+def test_explicit_calendar_value_beats_default_and_folder_defaults():
+    # Primary: account-level value beats folder_defaults in both directions.
+    assert (
+        resolve_primary_policy(
+            {"process_for_calendar": True, "folder_defaults": {"process_for_calendar": False}}
+        ).process_for_calendar
+        is True
+    )
+    assert (
+        resolve_primary_policy(
+            {"process_for_calendar": False, "folder_defaults": {"process_for_calendar": True}}
+        ).process_for_calendar
+        is False
+    )
+    # Extra folder: per-folder value beats folder_defaults in both directions.
+    assert (
+        resolve_extra_folder_policy(
+            {"folder_defaults": {"process_for_calendar": False}}, _extra(process_for_calendar=True)
+        ).process_for_calendar
+        is True
+    )
+    assert (
+        resolve_extra_folder_policy(
+            {"folder_defaults": {"process_for_calendar": True}}, _extra(process_for_calendar=False)
+        ).process_for_calendar
+        is False
+    )

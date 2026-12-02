@@ -122,6 +122,29 @@ def test_import_message_normal_adds_inbox(mock_exec):
     assert "INBOX" in label_ids
     assert "LBL" in label_ids
     assert "SPAM" not in label_ids
+    # import_message's own fallback is now off; callers pass the resolved policy.
+    assert call_kwargs["processForCalendar"] is False
+
+
+@patch("fetcher.gmail_client._execute_with_backoff")
+def test_import_message_explicit_process_for_calendar_true(mock_exec):
+    mock_exec.side_effect = lambda fn: fn()
+    service = MagicMock()
+    service.users.return_value.messages.return_value.import_.return_value.execute.return_value = {
+        "id": "g2b"
+    }
+    import_message(
+        service,
+        "me",
+        RAW,
+        label_ids=["LBL"],
+        inbox_label_id="INBOX",
+        unread_label_id="UNREAD",
+        mark_unread=True,
+        never_mark_spam=True,
+        process_for_calendar=True,
+    )
+    call_kwargs = service.users.return_value.messages.return_value.import_.call_args.kwargs
     assert call_kwargs["processForCalendar"] is True
 
 

@@ -238,7 +238,7 @@ def import_message(
     deliver_as_spam: bool = False,
     spam_label_id: str | None = None,
     explicit_labels: bool = False,
-    process_for_calendar: bool = True,
+    process_for_calendar: bool = False,
 ) -> str:
     """
     Import a single message using users.messages.import.

@@ -359,7 +359,7 @@ def _deliver_to_gmail_destinations(
     explicit_label_names: list[str] | None = None,
     explicit_label_ids_by_dest: list[list[str]] | None = None,
     label_cache: _GmailLabelCache | None = None,
-    process_for_calendar: bool = True,
+    process_for_calendar: bool = False,
 ) -> _DeliverResult:
     """
     Ensure every current Gmail destination has this message.
@@ -640,7 +640,7 @@ def _process_mailbox(
     only_new: bool,
     deliver_as_spam: bool = False,
     log_prefix: str = "",
-    process_for_calendar: bool = True,
+    process_for_calendar: bool = False,
     failed_mailbox: str | None = None,
     archive_mailbox: str | None = None,
     explicit_label_names: list[str] | None = None,

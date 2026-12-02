@@ -12,6 +12,7 @@
       "never_mark_spam": true,
       "check_spam_folder": true,
       "spam_mailbox": null,
+      "process_for_calendar": false,
       "folder_defaults": {
         "never_mark_spam": null,
         "process_for_calendar": null,
