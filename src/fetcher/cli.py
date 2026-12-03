@@ -84,6 +84,32 @@ def main() -> None:
     )
     p_install_service.set_defaults(func=_cmd_install_service)
 
+    # Persisted Gmail permanent rejections (left on the ISP, skipped on later runs)
+    p_rej = sub.add_parser(
+        "rejections",
+        help="List or clear messages Gmail permanently rejected (they stay on the ISP)",
+    )
+    rej_sub = p_rej.add_subparsers(dest="rejections_command", required=True)
+    p_rej_list = rej_sub.add_parser("list", help="Show persisted rejections")
+    p_rej_list.add_argument("--account-id", default=None, help="Only this IMAP account id")
+    p_rej_list.add_argument("--mailbox", default=None, help="Only this ISP mailbox name")
+    p_rej_clear = rej_sub.add_parser(
+        "clear",
+        help="Forget rejections so the next run retries them (rewinds the watermark)",
+    )
+    p_rej_clear.add_argument("--account-id", default=None, help="Only this IMAP account id")
+    p_rej_clear.add_argument("--mailbox", default=None, help="Only this ISP mailbox name")
+    p_rej_clear.add_argument("--uid", type=int, default=None, help="Only this ISP UID")
+    p_rej_clear.add_argument(
+        "--all", action="store_true", help="Clear every persisted rejection (no other filter)"
+    )
+    p_rej_clear.add_argument(
+        "--no-rewind",
+        action="store_true",
+        help="Do not move the watermark back (the next run only retries UIDs above it)",
+    )
+    p_rej.set_defaults(func=_cmd_rejections)
+
     args = parser.parse_args()
     if not args.command:
         parser.print_help()
@@ -110,6 +136,10 @@ def _cmd_run(args: argparse.Namespace) -> None:
         f"Imported: {result['imported']}, Skipped (duplicate): {result['skipped_duplicate']}, "
         f"Deleted from ISP: {result['deleted']}"
     )
+    if result.get("rejected"):
+        print(f"Rejected by Gmail (left on ISP): {result['rejected']}")
+    if result.get("rejection_warning"):
+        print(f"Warning: {result['rejection_warning']}", file=sys.stderr)
     if result.get("last_fetch_time"):
         print(f"Last fetch: {result['last_fetch_time']}")
     accounts = result.get("accounts") or []
@@ -124,6 +154,68 @@ def _cmd_run(args: argparse.Namespace) -> None:
                     f"  [{aid}] imported={acct.get('imported', 0)} "
                     f"skipped={acct.get('skipped_duplicate', 0)} deleted={acct.get('deleted', 0)}"
                 )
+
+
+def _state_db_path(config_path: str) -> Path:
+    """State DB path from config.json (relative paths resolve next to the config)."""
+    cfg = load_config(config_path, resolve_password=False)
+    raw = (cfg.get("state") or {}).get("db_path", "state.db")
+    db_path = Path(raw)
+    if not db_path.is_absolute():
+        db_path = Path(config_path).resolve().parent / db_path
+    return db_path
+
+
+def _cmd_rejections(args: argparse.Namespace) -> None:
+    """List or clear persisted Gmail permanent rejections."""
+    from .state import StateStore
+
+    config_path = args.config or str(get_config_path())
+    try:
+        db_path = _state_db_path(config_path)
+    except FileNotFoundError as e:
+        print(f"Config not found: {e}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    store = StateStore(str(db_path))
+    store.connect()
+    try:
+        if args.rejections_command == "list":
+            rows = store.list_rejections(account_id=args.account_id, mailbox=args.mailbox)
+            if not rows:
+                print("No persisted Gmail rejections.")
+                return
+            for row in rows:
+                reason = row.get("reason") or "-"
+                print(
+                    f"[{row['account_id']}] mailbox={row['mailbox']!r} "
+                    f"uidvalidity={row['uid_validity']} uid={row['uid']} "
+                    f"at={row.get('created_at') or '-'} reason={reason}"
+                )
+            print(f"{len(rows)} rejection(s). Clear with: fetch2gmail rejections clear --all")
+            return
+
+        has_filter = any(
+            [args.account_id, args.mailbox, args.uid is not None, args.all]
+        )
+        if not has_filter:
+            print(
+                "Refusing to clear without a filter. Use --account-id, --mailbox, --uid, or --all.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        removed = store.clear_rejections(
+            account_id=args.account_id,
+            mailbox=args.mailbox,
+            uid=args.uid,
+            rewind_watermark=not args.no_rewind,
+        )
+        print(f"Cleared {removed} rejection(s). They will be retried on the next run.")
+    finally:
+        store.close()
 
 
 def _cmd_config(args: argparse.Namespace) -> None:
@@ -306,6 +398,8 @@ def _write_default_config(dest: Path) -> None:
                 "never_mark_spam": True,
                 "check_spam_folder": True,
                 "spam_mailbox": None,
+                "labels": None,
+                "on_permanent_rejection": None,
                 "folder_defaults": {
                     "never_mark_spam": None,
                     "process_for_calendar": None,
@@ -317,6 +411,7 @@ def _write_default_config(dest: Path) -> None:
                     "process_for_calendar": False,
                     "failed_mailbox": None,
                     "archive_mailbox": None,
+                    "labels": None,
                 },
                 "extra_folders": [],
                 "use_idle": True,
@@ -369,6 +464,8 @@ def config_wizard_interactive() -> None:
                 "never_mark_spam": True,
                 "check_spam_folder": True,
                 "spam_mailbox": None,
+                "labels": None,
+                "on_permanent_rejection": None,
                 "folder_defaults": {
                     "never_mark_spam": None,
                     "process_for_calendar": None,
@@ -380,6 +477,7 @@ def config_wizard_interactive() -> None:
                     "process_for_calendar": False,
                     "failed_mailbox": None,
                     "archive_mailbox": None,
+                    "labels": None,
                 },
                 "extra_folders": [],
                 "use_idle": True,

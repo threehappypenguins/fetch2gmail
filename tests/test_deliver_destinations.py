@@ -600,3 +600,90 @@ def test_profile_failure_alias_does_not_reimport_after_success(tmp_path):
     assert third.all_already_had is True
     mock_import.assert_not_called()
     store.close()
+
+
+# --- explicit label names (primary/junk labels) ----------------------------------
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_empty_explicit_labels_add_no_system_labels(mock_find, mock_import):
+    """labels: [] is an explicit choice: no INBOX, no SPAM, no ISP label."""
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=[],
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == []
+    assert kwargs["explicit_labels"] is True
+    assert kwargs["deliver_as_spam"] is False
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_unset_explicit_labels_keep_isp_label_default(mock_find, mock_import):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == ["LBL"]
+    assert kwargs["explicit_labels"] is False
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+@patch("fetcher.run._ensure_label", side_effect=lambda service, name, **kwargs: f"id:{name}")
+def test_junk_style_custom_labels_replace_spam_default(mock_ensure, mock_find, mock_import):
+    """Junk with spam_policy.labels: custom labels only, no SPAM add, no INBOX."""
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        deliver_as_spam=False,
+        explicit_label_names=["Reviewed"],
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == ["id:Reviewed"]
+    assert "SPAM" not in kwargs["label_ids"]
+    assert kwargs["deliver_as_spam"] is False
+    assert kwargs["explicit_labels"] is True
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+@patch("fetcher.run._ensure_label", side_effect=lambda service, name, **kwargs: f"id:{name}")
+def test_explicit_spam_label_is_applied_only_when_listed(mock_ensure, mock_find, mock_import):
+    _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=False,
+        mark_unread=True,
+        deliver_as_spam=False,
+        explicit_label_names=["SPAM", "Reviewed"],
+    )
+    label_ids = mock_import.call_args.kwargs["label_ids"]
+    assert "SPAM" in label_ids
+    assert "id:Reviewed" in label_ids
+    assert "INBOX" not in label_ids

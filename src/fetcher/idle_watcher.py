@@ -21,6 +21,8 @@ from typing import Any
 
 from imapclient import IMAPClient
 
+from .folder_policy import primary_mailbox_name
+
 logger = logging.getLogger(__name__)
 
 # Socket / reconnect defaults
@@ -209,7 +211,7 @@ def connection_identity(settings: dict[str, Any]) -> tuple[Any, ...]:
         int(settings.get("port", 993)),
         settings.get("username"),
         settings.get("password"),
-        settings.get("mailbox") or "INBOX",
+        primary_mailbox_name(settings),
         bool(settings.get("use_ssl", True)),
     )
 

@@ -226,6 +226,29 @@ class StateStore:
             "ON hash_deliveries(account_id, message_hash)"
         )
 
+    def _ensure_rejected_messages_table(self) -> None:
+        """
+        Permanent Gmail rejections left on the ISP (no usable failed folder).
+
+        Additive: CREATE IF NOT EXISTS, so older DBs upgrade in place and a rollback
+        to a release without this table keeps working (it simply ignores it).
+        """
+        assert self._conn is not None
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rejected_messages (
+                account_id TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                uid_validity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                message_hash TEXT,
+                reason TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (account_id, mailbox, uid_validity, uid)
+            )
+            """
+        )
+
     def _create_tables(self) -> None:
         """Inspect schema and create/migrate. Caller must hold `_schema_lock`.
 
@@ -259,8 +282,9 @@ class StateStore:
                     "ON uid_to_gmail(message_hash)"
                 )
                 self._conn.commit()
-            # Always ensure additive hash_deliveries exists (fresh or upgraded DB).
+            # Always ensure additive tables exist (fresh or upgraded DB).
             self._ensure_hash_deliveries_table()
+            self._ensure_rejected_messages_table()
             self._conn.commit()
         except Exception:
             try:
@@ -504,6 +528,170 @@ class StateStore:
             (account_id, mailbox, uid_validity),
         ).fetchone()
         return row[0] if row else None
+
+    def record_rejection(
+        self,
+        mailbox: str,
+        uid_validity: int,
+        uid: int,
+        *,
+        message_hash: str | None = None,
+        reason: str | None = None,
+        account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> None:
+        """Remember a permanently rejected UID so later runs skip it (message stays on ISP)."""
+        self.connect()
+        assert self._conn is not None
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO rejected_messages
+                (account_id, mailbox, uid_validity, uid, message_hash, reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+            """,
+            (account_id, mailbox, uid_validity, uid, message_hash, reason),
+        )
+        self._conn.commit()
+
+    def rejected_uids(
+        self,
+        mailbox: str,
+        uid_validity: int,
+        account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> set[int]:
+        """UIDs previously recorded as permanently rejected for this mailbox/UIDVALIDITY."""
+        self.connect()
+        assert self._conn is not None
+        rows = self._conn.execute(
+            """
+            SELECT uid FROM rejected_messages
+            WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+            """,
+            (account_id, mailbox, uid_validity),
+        ).fetchall()
+        return {int(r[0]) for r in rows}
+
+    def count_rejections(self, account_id: str | None = None) -> int:
+        """Number of persisted rejections (optionally for one account)."""
+        self.connect()
+        assert self._conn is not None
+        if account_id is None:
+            row = self._conn.execute("SELECT COUNT(*) FROM rejected_messages").fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM rejected_messages WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def list_rejections(
+        self,
+        account_id: str | None = None,
+        mailbox: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Persisted rejections, oldest-UID first, optionally filtered."""
+        self.connect()
+        assert self._conn is not None
+        clauses, params = self._rejection_filter(account_id, mailbox, None, None)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT account_id, mailbox, uid_validity, uid, message_hash, reason, created_at
+            FROM rejected_messages {where}
+            ORDER BY account_id, mailbox, uid_validity, uid
+            """,
+            params,
+        ).fetchall()
+        return [
+            {
+                "account_id": r[0],
+                "mailbox": r[1],
+                "uid_validity": r[2],
+                "uid": r[3],
+                "message_hash": r[4],
+                "reason": r[5],
+                "created_at": r[6],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _rejection_filter(
+        account_id: str | None,
+        mailbox: str | None,
+        uid: int | None,
+        uid_validity: int | None,
+    ) -> tuple[list[str], list[object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if mailbox is not None:
+            clauses.append("mailbox = ?")
+            params.append(mailbox)
+        if uid is not None:
+            clauses.append("uid = ?")
+            params.append(uid)
+        if uid_validity is not None:
+            clauses.append("uid_validity = ?")
+            params.append(uid_validity)
+        return clauses, params
+
+    def clear_rejections(
+        self,
+        *,
+        account_id: str | None = None,
+        mailbox: str | None = None,
+        uid: int | None = None,
+        uid_validity: int | None = None,
+        rewind_watermark: bool = True,
+    ) -> int:
+        """
+        Forget matching persisted rejections so the next fetch retries them.
+
+        With rewind_watermark (default), each affected account/mailbox/UIDVALIDITY
+        watermark is moved back to just below its lowest cleared UID. Messages
+        already imported after that point are re-checked and deduplicated by
+        hash and Message-ID, so they are not imported twice.
+        Returns the number of rejection rows removed.
+        """
+        self.connect()
+        assert self._conn is not None
+        clauses, params = self._rejection_filter(account_id, mailbox, uid, uid_validity)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT account_id, mailbox, uid_validity, MIN(uid), COUNT(*)
+            FROM rejected_messages {where}
+            GROUP BY account_id, mailbox, uid_validity
+            """,
+            params,
+        ).fetchall()
+        if not rows:
+            return 0
+        removed = 0
+        for acct, mb, uv, min_uid, count in rows:
+            if rewind_watermark:
+                state_row = self._conn.execute(
+                    """
+                    SELECT last_processed_uid FROM uid_state
+                    WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+                    """,
+                    (acct, mb, uv),
+                ).fetchone()
+                if state_row is not None and int(state_row[0]) >= int(min_uid):
+                    self._conn.execute(
+                        """
+                        UPDATE uid_state
+                        SET last_processed_uid = ?, updated_at = datetime('now', 'localtime')
+                        WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+                        """,
+                        (max(0, int(min_uid) - 1), acct, mb, uv),
+                    )
+            removed += int(count)
+        cur = self._conn.execute(f"DELETE FROM rejected_messages {where}", params)
+        self._conn.commit()
+        return int(cur.rowcount or removed)
 
     def get_last_fetch_time_any(
         self,

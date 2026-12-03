@@ -4,8 +4,15 @@ Per-folder import policy: spam/calendar flags, failed/archive mailboxes, extra f
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PRIMARY_MAILBOX = "INBOX"
+ON_PERMANENT_REJECTION_SKIP = "skip"
+ON_PERMANENT_REJECTION_STOP = "stop"
 
 
 @dataclass(frozen=True)
@@ -14,6 +21,8 @@ class FolderPolicy:
     process_for_calendar: bool
     failed_mailbox: str | None
     archive_mailbox: str | None
+    # None = unset (today's labels/INBOX/SPAM behavior). [] = archive with no labels.
+    labels: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +60,65 @@ def _optional_mailbox(value: Any) -> str | None:
 
 def _policy_dict(raw: Any) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+def parse_labels(value: Any) -> list[str] | None:
+    """
+    Optional custom Gmail labels for the primary mailbox or junk folder.
+
+    None (or a blank string) means unset, so today's default labels apply.
+    A list (including an empty list) is explicit: [] means "no labels".
+    """
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    if isinstance(value, str):
+        if not value.strip():
+            return None
+        return [p.strip() for p in value.split(",") if p.strip()]
+    return None
+
+
+def primary_mailbox_name(imap_cfg: dict[str, Any]) -> str:
+    """
+    Configured primary mailbox, falling back to INBOX only when unset or empty.
+
+    Non-empty values are returned exactly as configured (no strip or case change)
+    so existing state.db watermark keys stay valid.
+    """
+    raw = imap_cfg.get("mailbox")
+    if raw is None:
+        return DEFAULT_PRIMARY_MAILBOX
+    text = str(raw)
+    if not text.strip():
+        return DEFAULT_PRIMARY_MAILBOX
+    return text
+
+
+def on_permanent_rejection_mode(imap_cfg: dict[str, Any], *, warn: bool = False) -> str:
+    """
+    What to do when Gmail permanently rejects a message and no failed folder is usable.
+
+    "skip" (default): record the rejection, leave the message on the ISP, continue.
+    "stop": 1.4.2 behavior: set an error, do not advance the watermark, stop the mailbox.
+    Unknown values fall back to "skip".
+    """
+    raw = imap_cfg.get("on_permanent_rejection")
+    if raw is None:
+        return ON_PERMANENT_REJECTION_SKIP
+    text = str(raw).strip().lower()
+    if text in ("", ON_PERMANENT_REJECTION_SKIP):
+        return ON_PERMANENT_REJECTION_SKIP
+    if text == ON_PERMANENT_REJECTION_STOP:
+        return ON_PERMANENT_REJECTION_STOP
+    if warn:
+        logger.warning(
+            "Unknown on_permanent_rejection %r; using %r",
+            raw,
+            ON_PERMANENT_REJECTION_SKIP,
+        )
+    return ON_PERMANENT_REJECTION_SKIP
 
 
 def parse_extra_folders(imap_cfg: dict[str, Any]) -> list[ExtraFolder]:
@@ -123,6 +191,7 @@ def resolve_primary_policy(imap_cfg: dict[str, Any]) -> FolderPolicy:
             _optional_mailbox(imap_cfg.get("archive_mailbox")),
             _optional_mailbox(defaults.get("archive_mailbox")),
         ),
+        labels=parse_labels(imap_cfg.get("labels")),
     )
 
 
@@ -155,20 +224,46 @@ def resolve_extra_folder_policy(
     )
 
 
+def _junk_never_mark_spam(spam: dict[str, Any], labels: list[str] | None) -> bool:
+    configured = _first_bool(_optional_bool(spam.get("never_mark_spam")), default=True)
+    if labels_force_never_mark_spam(labels):
+        return True
+    return configured
+
+
+def labels_force_never_mark_spam(labels: list[str] | None) -> bool:
+    """
+    True when custom junk labels exclude SPAM.
+
+    Gmail's spam classifier must not re-mark mail the user routed to other labels,
+    so never_mark_spam is forced on in that case (see junk_never_mark_spam_forced).
+    """
+    return labels is not None and not labels_include_spam(labels)
+
+
+def junk_never_mark_spam_forced(imap_cfg: dict[str, Any]) -> bool:
+    """True when spam_policy.never_mark_spam=false is overridden by custom labels."""
+    spam = _policy_dict(imap_cfg.get("spam_policy"))
+    labels = parse_labels(spam.get("labels"))
+    configured = _first_bool(_optional_bool(spam.get("never_mark_spam")), default=True)
+    return labels_force_never_mark_spam(labels) and configured is False
+
+
 def resolve_junk_policy(imap_cfg: dict[str, Any]) -> FolderPolicy:
     """
     Policy for the auto-detected junk/spam folder.
 
     Boolean fallbacks are fixed (never_mark_spam on, process_for_calendar off).
     failed/archive fall through spam_policy → folder_defaults → none.
+
+    spam_policy.labels (when set) replaces the SPAM-only default. If those labels
+    do not include SPAM, never_mark_spam is forced on.
     """
     spam = _policy_dict(imap_cfg.get("spam_policy"))
     defaults = _policy_dict(imap_cfg.get("folder_defaults"))
+    labels = parse_labels(spam.get("labels"))
     return FolderPolicy(
-        never_mark_spam=_first_bool(
-            _optional_bool(spam.get("never_mark_spam")),
-            default=True,
-        ),
+        never_mark_spam=_junk_never_mark_spam(spam, labels),
         process_for_calendar=_first_bool(
             _optional_bool(spam.get("process_for_calendar")),
             default=False,
@@ -181,6 +276,7 @@ def resolve_junk_policy(imap_cfg: dict[str, Any]) -> FolderPolicy:
             _optional_mailbox(spam.get("archive_mailbox")),
             _optional_mailbox(defaults.get("archive_mailbox")),
         ),
+        labels=labels,
     )
 
 
@@ -251,8 +347,18 @@ def labels_include_spam(labels: list[str] | None) -> bool:
     return any(str(x).strip().upper() == "SPAM" for x in labels)
 
 
-def mailboxes_to_verify(imap_cfg: dict[str, Any]) -> list[str]:
-    """Mailbox names that must exist on the ISP when saving config."""
+def mailboxes_to_verify(
+    imap_cfg: dict[str, Any],
+    *,
+    include_primary: bool = True,
+) -> list[str]:
+    """
+    Mailbox names that must exist on the ISP when saving config.
+
+    Failed folders are not listed: they are created on first use. Archive folders,
+    the junk override, extra folders and (when include_primary) a non-INBOX primary
+    mailbox are verified.
+    """
     names: list[str] = []
     seen: set[str] = set()
 
@@ -266,18 +372,18 @@ def mailboxes_to_verify(imap_cfg: dict[str, Any]) -> list[str]:
         seen.add(key)
         names.append(name)
 
-    _add(imap_cfg.get("failed_mailbox"))
+    if include_primary:
+        primary = primary_mailbox_name(imap_cfg)
+        if mailbox_identity(primary) != DEFAULT_PRIMARY_MAILBOX:
+            _add(primary)
     _add(imap_cfg.get("archive_mailbox"))
     defaults = _policy_dict(imap_cfg.get("folder_defaults"))
-    _add(defaults.get("failed_mailbox"))
     _add(defaults.get("archive_mailbox"))
     spam = _policy_dict(imap_cfg.get("spam_policy"))
-    _add(spam.get("failed_mailbox"))
     _add(spam.get("archive_mailbox"))
     if bool(imap_cfg.get("check_spam_folder", True)):
         _add(imap_cfg.get("spam_mailbox"))
     for folder in parse_extra_folders(imap_cfg):
         _add(folder.mailbox)
-        _add(folder.failed_mailbox)
         _add(folder.archive_mailbox)
     return names

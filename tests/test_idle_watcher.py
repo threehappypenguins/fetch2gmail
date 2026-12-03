@@ -363,3 +363,21 @@ def test_run_poll_cycle_switch_to_idle_during_wait():
     assert switch is True
     assert wakes == []
     assert new_last == last_run_at
+
+
+def test_connection_identity_blank_mailbox_matches_inbox():
+    """Blank/whitespace primary mailbox is INBOX, so it must not force a reconnect."""
+    base = {"host": "h", "port": 993, "username": "u", "password": "p", "use_ssl": True}
+    inbox = connection_identity({**base, "mailbox": "INBOX"})
+    assert connection_identity({**base, "mailbox": "   "}) == inbox
+    assert connection_identity({**base, "mailbox": None}) == inbox
+    assert connection_identity(base) == inbox
+
+
+def test_connection_identity_keeps_non_inbox_name_exactly():
+    """Non-empty primary names are not normalized (state keys use the exact string)."""
+    base = {"host": "h", "port": 993, "username": "u", "password": "p", "use_ssl": True}
+    assert connection_identity({**base, "mailbox": " Work "})[4] == " Work "
+    assert connection_identity({**base, "mailbox": "Work"}) != connection_identity(
+        {**base, "mailbox": "INBOX"}
+    )
