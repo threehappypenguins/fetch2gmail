@@ -148,6 +148,55 @@ def test_run_output_reports_rejected_count_and_warning(tmp_path, monkeypatch, ca
     assert "Gmail permanently rejected 2" in captured.err
 
 
+def test_failed_run_still_reports_earlier_rejections(tmp_path, capsys):
+    """Skips recorded before the failure were already advanced past; show them."""
+    cfg = _cfg(tmp_path)
+    fake = {
+        "error": "isp2: Incomplete Gmail delivery for uid=5",
+        "imported": 1,
+        "skipped_duplicate": 0,
+        "deleted": 1,
+        "rejected": 2,
+        "rejection_warning": "isp1: Gmail permanently rejected 2 message(s)",
+        "last_fetch_time": None,
+        "accounts": [],
+    }
+    with patch("fetcher.cli.run_all_accounts", return_value=fake):
+        with pytest.raises(SystemExit) as exc:
+            cli._cmd_run(argparse.Namespace(config=str(cfg), dry_run=False))
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Imported: 1, Skipped (duplicate): 0, Deleted from ISP: 1" in captured.out
+    assert "Rejected by Gmail (left on ISP): 2" in captured.out
+    assert "Gmail permanently rejected 2" in captured.err
+    assert "Run error: isp2: Incomplete Gmail delivery" in captured.err
+
+
+def test_failed_run_reports_totals_even_without_rejections(tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    fake = {"error": "isp2: boom", "imported": 3, "skipped_duplicate": 1, "deleted": 3,
+            "rejected": 0, "rejection_warning": None}
+    with patch("fetcher.cli.run_all_accounts", return_value=fake):
+        with pytest.raises(SystemExit):
+            cli._cmd_run(argparse.Namespace(config=str(cfg), dry_run=False))
+    captured = capsys.readouterr()
+    assert "Imported: 3, Skipped (duplicate): 1, Deleted from ISP: 3" in captured.out
+    assert "Rejected by Gmail" not in captured.out
+    assert "Run error: isp2: boom" in captured.err
+
+
+def test_failed_run_without_rejections_prints_only_the_error(tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    fake = {"error": "boom", "imported": 0, "skipped_duplicate": 0, "deleted": 0,
+            "rejected": 0, "rejection_warning": None}
+    with patch("fetcher.cli.run_all_accounts", return_value=fake):
+        with pytest.raises(SystemExit):
+            cli._cmd_run(argparse.Namespace(config=str(cfg), dry_run=False))
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Run error: boom" in captured.err
+
+
 def test_run_output_without_rejections_is_unchanged(tmp_path, capsys):
     cfg = _cfg(tmp_path)
     fake = {

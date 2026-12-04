@@ -215,6 +215,56 @@ def test_inbox_primary_is_not_verified(web_cfg):
     assert verify.call_args.kwargs["include_primary"] is False
 
 
+def _capture_credential_checks(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+    monkeypatch.setattr(web_ui, "_verify_imap_credentials", lambda **k: calls.append(k))
+    return calls
+
+
+@pytest.mark.parametrize("saved,submitted", [("Work", "Work"), ("Work", "INBOX"), ("INBOX", "INBOX")])
+def test_password_check_logs_in_against_inbox(web_cfg, monkeypatch, saved, submitted):
+    """A saved primary that has disappeared must not block saving valid credentials."""
+    write, _ = web_cfg
+    calls = _capture_credential_checks(monkeypatch)
+    write(_existing_cfg(mailbox=saved))
+    api_config_update(MagicMock(), _update(mailbox=submitted, password="pw"))
+    assert [c["mailbox"] for c in calls] == ["INBOX"]
+
+
+def test_password_check_with_new_custom_primary_uses_include_primary_not_login(
+    web_cfg, monkeypatch
+):
+    write, verify = web_cfg
+    calls = _capture_credential_checks(monkeypatch)
+    write(_existing_cfg(mailbox="INBOX"))
+    api_config_update(MagicMock(), _update(mailbox="Work", password="pw"))
+    assert [c["mailbox"] for c in calls] == ["INBOX"]
+    assert verify.call_args.kwargs["include_primary"] is True
+
+
+def _legacy_update(**fields) -> ConfigUpdate:
+    return ConfigUpdate(imap_password="pw", **fields)
+
+
+def test_legacy_password_update_logs_in_against_inbox_when_primary_unchanged(
+    web_cfg, monkeypatch
+):
+    write, _ = web_cfg
+    calls = _capture_credential_checks(monkeypatch)
+    write(_existing_cfg(mailbox="Work"))
+    api_config_update(MagicMock(), _legacy_update())  # no mailbox submitted
+    api_config_update(MagicMock(), _legacy_update(imap_mailbox="Work"))
+    assert [c["mailbox"] for c in calls] == ["INBOX", "INBOX"]
+
+
+def test_legacy_password_update_opens_a_newly_chosen_custom_primary(web_cfg, monkeypatch):
+    write, _ = web_cfg
+    calls = _capture_credential_checks(monkeypatch)
+    write(_existing_cfg(mailbox="INBOX"))
+    api_config_update(MagicMock(), _legacy_update(imap_mailbox="Work"))
+    assert [c["mailbox"] for c in calls] == ["Work"]
+
+
 def _fake_session(missing: set[str]):
     class Sess:
         def __enter__(self):
@@ -348,3 +398,88 @@ def test_save_handler_forwards_labels_and_rejection_mode():
     # Forwarded as-is so null (default) stays distinct from [] (no labels).
     assert "labels: a.labels," in block
     assert "on_permanent_rejection: a.on_permanent_rejection," in block
+
+
+# --- copy-all reports rejections -----------------------------------------------------
+
+
+def _two_account_cfg() -> dict:
+    cfg = _existing_cfg()
+    second = dict(cfg["imap_accounts"][0], id="second")
+    cfg["imap_accounts"].append(second)
+    return cfg
+
+
+def _copy_all_with(web_cfg, monkeypatch, results: dict[str, dict]):
+    from contextlib import nullcontext
+
+    write, _ = web_cfg
+    write(_two_account_cfg())
+    monkeypatch.setattr(web_ui, "setup_logging", lambda: None)
+    monkeypatch.setattr(web_ui, "install_log_buffer", lambda: None)
+    monkeypatch.setattr(web_ui, "pause_idle_connection", lambda **k: nullcontext())
+    monkeypatch.setattr(web_ui, "run_copy_all", lambda **k: results[k["account_id"]])
+    return web_ui.api_fetch_copy_all(MagicMock(), web_ui.CopyAllBody(delete_after=False))
+
+
+def _copy_result(**over) -> dict:
+    base = {
+        "error": None,
+        "imported": 0,
+        "skipped_duplicate": 0,
+        "deleted": 0,
+        "rejected": 0,
+        "rejection_warning": None,
+    }
+    base.update(over)
+    return base
+
+
+def test_copy_all_response_aggregates_rejected_count_and_warning(web_cfg, monkeypatch):
+    out = _copy_all_with(
+        web_cfg,
+        monkeypatch,
+        {
+            "default": _copy_result(imported=2, rejected=2, rejection_warning="uid=1 bad; uid=2 bad"),
+            "second": _copy_result(imported=1, rejected=1, rejection_warning="uid=9 bad"),
+        },
+    )
+    assert out["rejected"] == 3
+    assert out["rejection_warning"] == "default: uid=1 bad; uid=2 bad; second: uid=9 bad"
+    assert out["imported"] == 3
+    # Per-account state is still recorded for /api/status.
+    assert web_ui._rejection_state_for("default")[0] == 2
+    assert web_ui._rejection_state_for("second")[0] == 1
+
+
+def test_copy_all_response_without_rejections_has_zero_and_no_warning(web_cfg, monkeypatch):
+    out = _copy_all_with(
+        web_cfg,
+        monkeypatch,
+        {"default": _copy_result(imported=1), "second": _copy_result(imported=1)},
+    )
+    assert out["rejected"] == 0
+    assert out["rejection_warning"] is None
+
+
+def test_copy_all_reports_rejections_even_when_a_later_account_fails(web_cfg, monkeypatch):
+    out = _copy_all_with(
+        web_cfg,
+        monkeypatch,
+        {
+            "default": _copy_result(rejected=1, rejection_warning="uid=4 bad"),
+            "second": _copy_result(error="Incomplete Gmail delivery for uid=5"),
+        },
+    )
+    assert out["error"] == "second: Incomplete Gmail delivery for uid=5"
+    assert out["rejected"] == 1
+    assert out["rejection_warning"] == "default: uid=4 bad"
+
+
+def test_copy_all_message_shows_rejected_count_for_success_and_error():
+    js = web_ui._APP_JS
+    start = js.index("document.getElementById('btnCopyAll').onclick")
+    end = js.index("document.getElementById('gmail_use_label').onchange", start)
+    block = js[start:end]
+    assert "j.rejected" in block
+    assert block.count("rejNote") >= 3  # defined once, used in the error and ok messages

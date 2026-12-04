@@ -11,13 +11,15 @@ Stores (scoped by account_id):
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import logging
 import sqlite3
+import sys
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -28,21 +30,121 @@ try:
 except ImportError:  # pragma: no cover - non-Unix
     fcntl = None  # type: ignore[assignment]
 
+# --- Inter-process file locking -----------------------------------------------------
+#
+# Serializing the CLI (rejections clear) with fetching depends on a real OS lock, so
+# there is no silent fallback: Unix uses flock, Windows uses LockFileEx (shared and
+# exclusive, like flock), and any other platform raises instead of running unlocked.
+
+_WIN_LOCKFILE_FAIL_IMMEDIATELY = 0x1
+_WIN_LOCKFILE_EXCLUSIVE_LOCK = 0x2
+
+
+def _locking_backend() -> str | None:
+    if fcntl is not None:
+        return "fcntl"
+    if sys.platform == "win32":
+        return "windows"
+    return None
+
+
+class _WinOverlapped(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
+_win_kernel32_cache: Any = None
+
+
+def _win_kernel32() -> Any:  # pragma: no cover - Windows only
+    global _win_kernel32_cache
+    if _win_kernel32_cache is None:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.LockFileEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_WinOverlapped),
+        ]
+        k32.LockFileEx.restype = wintypes.BOOL
+        k32.UnlockFileEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_WinOverlapped),
+        ]
+        k32.UnlockFileEx.restype = wintypes.BOOL
+        _win_kernel32_cache = k32
+    return _win_kernel32_cache
+
+
+def _win_osfhandle(fd: int) -> int:  # pragma: no cover - Windows only
+    import msvcrt
+
+    return msvcrt.get_osfhandle(fd)
+
+
+def _win_lock(fh: Any, exclusive: bool) -> None:
+    """Blocking LockFileEx on byte 0 of the lock file (shared unless exclusive)."""
+    flags = _WIN_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
+    handle = _win_osfhandle(fh.fileno())
+    overlapped = _WinOverlapped()
+    if not _win_kernel32().LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped)):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+
+
+def _win_unlock(fh: Any) -> None:
+    handle = _win_osfhandle(fh.fileno())
+    overlapped = _WinOverlapped()
+    if not _win_kernel32().UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped)):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+
+
+@contextmanager
+def _flock_file(lock_path: Path, *, exclusive: bool) -> Iterator[None]:
+    """
+    Hold an OS advisory file lock across processes (shared or exclusive).
+
+    Raises RuntimeError when the platform has no supported lock. Proceeding without
+    one would let a CLI clear and a fetch overwrite each other's watermark.
+    """
+    backend = _locking_backend()
+    if backend is None:
+        raise RuntimeError(
+            "Inter-process file locking is not available on this platform "
+            f"({sys.platform}); refusing to run without it so state.db watermarks "
+            "and rejection records cannot be corrupted by concurrent processes."
+        )
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if backend == "fcntl":
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        else:
+            _win_lock(fh, exclusive)
+        try:
+            yield
+        finally:
+            if backend == "fcntl":
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            else:
+                _win_unlock(fh)
+
 
 @contextmanager
 def _schema_lock(db_path: Path) -> Iterator[None]:
     """Exclusive lock for schema create/migrate (SQLite DDL cannot hold a write txn)."""
-    if fcntl is None:
+    with _flock_file(Path(str(db_path) + ".schema.lock"), exclusive=True):
         yield
-        return
-    lock_path = Path(str(db_path) + ".schema.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class _InProcessRWLock:
@@ -111,22 +213,6 @@ def _get_acct_thread_lock(db_key: Path, account_id: str) -> threading.Lock:
             lock = threading.Lock()
             _acct_thread_locks[key] = lock
         return lock
-
-
-@contextmanager
-def _flock_file(lock_path: Path, *, exclusive: bool) -> Iterator[None]:
-    """Acquire an OS advisory file lock across processes when fcntl is available."""
-    if fcntl is None:
-        yield
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        fcntl.flock(fh.fileno(), mode)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class StateStore:

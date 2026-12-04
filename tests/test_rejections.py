@@ -643,3 +643,61 @@ def test_clear_rejections_during_active_fetch_does_not_lose_retry(tmp_path):
     finally:
         allow_finish.set()
 
+
+
+# --- partial deliveries are never skipped or quarantined ---------------------------
+
+
+def _partial(uid: int, *, imported: bool = True) -> _DeliverResult:
+    """Dest A has the message (imported now, or already there); dest B rejected it."""
+    res = _perm(uid)
+    res.any_imported = imported
+    res.destinations_ok = 1
+    return res
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_partial_delivery_is_not_skipped_and_stays_retryable(state, imported):
+    imap = _imap([9, 10])
+    result, _ = _run(state, imap, {9: _partial(9, imported=imported), 10: _ok(10)})
+
+    assert result.error is not None and "uid=9" in result.error
+    assert "remaining destination can be retried" in result.error
+    assert result.rejected == 0
+    assert result.rejection_warnings == []
+    # No permanent record and the watermark did not move past it: it will be retried.
+    assert state.rejected_uids("INBOX", UV, account_id="isp1") == set()
+    assert state.get_last_processed_uid("INBOX", UV, account_id="isp1") != 9
+    # The mailbox stopped there; the message stays put and later mail was not processed.
+    imap.move_uid.assert_not_called()
+    imap.delete_uid.assert_not_called()
+    assert result.imported == 0
+
+
+def test_partial_delivery_is_not_moved_to_failed_folder(state):
+    imap = _imap([9])
+    result, _ = _run(state, imap, {9: _partial(9)}, failed_mailbox="Failed")
+
+    assert result.error is not None
+    imap.ensure_mailbox_exists.assert_not_called()
+    imap.move_uid.assert_not_called()
+    assert state.rejected_uids("INBOX", UV, account_id="isp1") == set()
+
+
+def test_partial_delivery_in_stop_mode_also_stays_retryable(state):
+    imap = _imap([9])
+    result, _ = _run(
+        state, imap, {9: _partial(9)}, failed_mailbox="Failed", on_permanent_rejection="stop"
+    )
+    assert result.error is not None
+    imap.move_uid.assert_not_called()
+    assert state.rejected_uids("INBOX", UV, account_id="isp1") == set()
+
+
+def test_partial_delivery_does_not_count_toward_the_streak(state):
+    """A partial stops the mailbox immediately; earlier skips are left as they were."""
+    imap = _imap([1, 2])
+    result, _ = _run(state, imap, {1: _perm(1), 2: _partial(2)})
+    assert result.rejected == 1
+    assert state.rejected_uids("INBOX", UV, account_id="isp1") == {1}
+    assert state.get_last_processed_uid("INBOX", UV, account_id="isp1") == 1

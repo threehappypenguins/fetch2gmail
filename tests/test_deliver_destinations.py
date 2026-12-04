@@ -687,3 +687,60 @@ def test_explicit_spam_label_is_applied_only_when_listed(mock_ensure, mock_find,
     assert "SPAM" in label_ids
     assert "id:Reviewed" in label_ids
     assert "INBOX" not in label_ids
+
+
+# --- partial deliveries stay distinguishable (and retryable) ------------------------
+
+
+def _deliver_two(**extra):
+    return _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com"), _ctx("gmail:b@example.com")],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        **extra,
+    )
+
+
+@patch("fetcher.run.import_message")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_later_destination_rejection_after_import_is_partial(mock_has, mock_import):
+    mock_import.side_effect = ["gid-a", _http(400)]
+    result = _deliver_two()
+    assert result.permanent_rejection is True
+    assert result.any_imported is True
+    assert result.destinations_ok == 1
+    assert result.partial_delivery is True
+
+
+@patch("fetcher.run.import_message", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822")
+def test_rejection_after_first_destination_already_had_it_is_partial(mock_has, mock_import):
+    """Later run: dest A is recognized as already delivered, dest B still rejects."""
+    mock_has.side_effect = ["gid-a", None]
+    result = _deliver_two()
+    assert result.any_imported is False  # nothing imported this run...
+    assert result.destinations_ok == 1  # ...but dest A has it
+    assert result.partial_delivery is True
+
+
+@patch("fetcher.run.import_message", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_rejection_by_first_destination_is_not_partial(mock_has, mock_import):
+    result = _deliver_two()
+    assert result.permanent_rejection is True
+    assert result.destinations_ok == 0
+    assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_transient_failure_after_import_is_not_flagged_permanent_partial(mock_has, mock_import):
+    mock_import.side_effect = ["gid-a", _http(503)]
+    result = _deliver_two()
+    assert result.destinations_ok == 1
+    assert result.permanent_rejection is False
+    assert result.partial_delivery is False

@@ -298,6 +298,24 @@ class _DeliverResult:
     message_id_header: str | None
     permanent_rejection: bool = False
     rejection_reason: str | None = None
+    # Destinations that hold the message after this call: imported now OR already
+    # there (Message-ID / state history). Lets callers tell a partial delivery from
+    # a message no destination accepted.
+    destinations_ok: int = 0
+
+    @property
+    def partial_delivery(self) -> bool:
+        """
+        A Gmail destination permanently rejected the message after another one
+        already has it. Skipping or quarantining it would strand the remaining
+        destinations, so callers must leave it retryable.
+        """
+        return (
+            not self.all_succeeded
+            and self.permanent_rejection
+            and not self.skip_entire_message
+            and self.destinations_ok > 0
+        )
 
 
 def _label_ids_for_names(
@@ -399,6 +417,7 @@ def _deliver_to_gmail_destinations(
     skip_entire_message = False
     permanent_rejection = False
     rejection_reason: str | None = None
+    destinations_ok = 0
     use_explicit = (
         explicit_label_ids_by_dest is not None or explicit_label_names is not None
     )
@@ -547,6 +566,7 @@ def _deliver_to_gmail_destinations(
                         idx + 1,
                         account_id,
                     )
+                destinations_ok += 1
                 continue
 
             all_already_had = False
@@ -573,6 +593,7 @@ def _deliver_to_gmail_destinations(
                 process_for_calendar=process_for_calendar,
             )
             any_imported = True
+            destinations_ok += 1
             if first_gmail_id is None:
                 first_gmail_id = gmail_id
             if state is not None and message_hash:
@@ -627,6 +648,7 @@ def _deliver_to_gmail_destinations(
         message_id_header=message_id_header,
         permanent_rejection=permanent_rejection,
         rejection_reason=rejection_reason,
+        destinations_ok=destinations_ok,
     )
 
 
@@ -922,8 +944,14 @@ def _process_mailbox_locked(
             if delete_after_import
             else None
         )
+        # A partial delivery (one destination has the message, a later one rejected it)
+        # is neither skipped nor quarantined: either would strand the remaining
+        # destinations. It falls through to the incomplete-delivery stop below, so the
+        # UID is retried; destinations that already have it are recognized and skipped.
         if deliver.skip_entire_message or (
-            not deliver.all_succeeded and deliver.permanent_rejection
+            not deliver.all_succeeded
+            and deliver.permanent_rejection
+            and not deliver.partial_delivery
         ):
             failed_ready = False
             if failed_dest:
@@ -1017,7 +1045,10 @@ def _process_mailbox_locked(
                     restore_to,
                     account_id=account_id,
                 )
-                del result.rejection_warnings[len(result.rejection_warnings) - len(streak_uids):]
+                # Each streak UID appended exactly one warning, and this branch only runs
+                # with at least REJECTION_STREAK_LIMIT - 1 streak entries, so the streak's
+                # warnings are always the last len(streak_uids) items.
+                del result.rejection_warnings[-len(streak_uids):]
                 result.rejected -= len(streak_uids)
                 streak_list = ", ".join(str(u) for u in [*streak_uids, msg.uid])
                 result.error = (
@@ -1071,10 +1102,19 @@ def _process_mailbox_locked(
         streak_base = msg.uid
 
         if not deliver.all_succeeded:
-            result.error = (
-                f"Incomplete Gmail delivery for uid={msg.uid} "
-                f"(one or more destinations failed)"
-            )
+            if deliver.partial_delivery:
+                result.error = (
+                    f"Incomplete Gmail delivery for uid={msg.uid}: "
+                    f"{deliver.destinations_ok} destination(s) have it, but another "
+                    f"permanently rejected it ({deliver.rejection_reason}). Left on the "
+                    "ISP and not skipped so the remaining destination can be retried; "
+                    "fix that destination and run again."
+                )
+            else:
+                result.error = (
+                    f"Incomplete Gmail delivery for uid={msg.uid} "
+                    f"(one or more destinations failed)"
+                )
             logger.warning(
                 "Stopping mailbox=%s after incomplete delivery for uid=%s [%s]",
                 mailbox,

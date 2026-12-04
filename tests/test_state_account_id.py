@@ -579,3 +579,105 @@ def test_processing_lock_reentrant_for_same_account_and_forbids_cross_account_ne
     finally:
         store.close()
 
+
+
+# --- inter-process lock backends ----------------------------------------------------
+
+
+def test_processing_lock_fails_when_no_file_locking_is_available(tmp_path, monkeypatch):
+    """No silent fallback: running unserialized could lose a rewound watermark."""
+    from fetcher import state as state_mod
+
+    store = StateStore(tmp_path / "state.db")
+    store.connect()
+    monkeypatch.setattr(state_mod, "_locking_backend", lambda: None)
+    with pytest.raises(RuntimeError, match="Inter-process file locking is not available"):
+        with store.processing_lock("a"):
+            pytest.fail("must not run without a lock")
+    with pytest.raises(RuntimeError, match="Inter-process file locking is not available"):
+        with store.processing_lock():
+            pytest.fail("must not run without a lock")
+    store.close()
+
+
+def test_connect_fails_when_no_file_locking_is_available(tmp_path, monkeypatch):
+    from fetcher import state as state_mod
+
+    monkeypatch.setattr(state_mod, "_locking_backend", lambda: None)
+    with pytest.raises(RuntimeError, match="Inter-process file locking is not available"):
+        StateStore(tmp_path / "state.db").connect()
+
+
+class _FakeKernel32:
+    def __init__(self, ok: bool = True) -> None:
+        self.ok = ok
+        self.calls: list[tuple] = []
+
+    def LockFileEx(self, handle, flags, reserved, low, high, overlapped):  # noqa: N802
+        self.calls.append(("lock", handle, flags, low, high))
+        return 1 if self.ok else 0
+
+    def UnlockFileEx(self, handle, reserved, low, high, overlapped):  # noqa: N802
+        self.calls.append(("unlock", handle, low, high))
+        return 1
+
+
+@pytest.fixture
+def windows_locking(monkeypatch):
+    """Exercise the Windows backend on any OS by faking kernel32."""
+    from fetcher import state as state_mod
+
+    fake = _FakeKernel32()
+    monkeypatch.setattr(state_mod, "_locking_backend", lambda: "windows")
+    monkeypatch.setattr(state_mod, "_win_kernel32", lambda: fake)
+    monkeypatch.setattr(state_mod, "_win_osfhandle", lambda fd: 4242)
+    monkeypatch.setattr(state_mod.ctypes, "WinError", lambda code=0: OSError(code), raising=False)
+    monkeypatch.setattr(state_mod.ctypes, "get_last_error", lambda: 33, raising=False)
+    return fake
+
+
+def test_windows_backend_takes_exclusive_and_shared_locks_and_unlocks(tmp_path, windows_locking):
+    from fetcher.state import _flock_file
+
+    path = tmp_path / "x.lock"
+    with _flock_file(path, exclusive=True):
+        assert windows_locking.calls == [("lock", 4242, 0x2, 1, 0)]
+    with _flock_file(path, exclusive=False):
+        pass
+    assert windows_locking.calls == [
+        ("lock", 4242, 0x2, 1, 0),
+        ("unlock", 4242, 1, 0),
+        ("lock", 4242, 0, 1, 0),  # shared: no EXCLUSIVE flag
+        ("unlock", 4242, 1, 0),
+    ]
+
+
+def test_windows_backend_unlocks_when_the_body_raises(tmp_path, windows_locking):
+    from fetcher.state import _flock_file
+
+    with pytest.raises(ValueError):
+        with _flock_file(tmp_path / "x.lock", exclusive=True):
+            raise ValueError("boom")
+    assert windows_locking.calls[-1][0] == "unlock"
+
+
+def test_windows_backend_raises_when_lock_cannot_be_taken(tmp_path, windows_locking):
+    from fetcher.state import _flock_file
+
+    windows_locking.ok = False
+    with pytest.raises(OSError):
+        with _flock_file(tmp_path / "x.lock", exclusive=True):
+            pytest.fail("must not run unlocked")
+
+
+def test_processing_lock_and_connect_work_through_windows_backend(tmp_path, windows_locking):
+    store = StateStore(tmp_path / "state.db")
+    store.connect()  # schema lock
+    with store.processing_lock("a"):
+        pass
+    with store.processing_lock():
+        pass
+    store.close()
+    kinds = [c[0] for c in windows_locking.calls]
+    # schema + (shared DB-level, per-account) + (exclusive DB-level), all released.
+    assert kinds.count("lock") == kinds.count("unlock") == 4

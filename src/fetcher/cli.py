@@ -117,6 +117,22 @@ def main() -> None:
     args.func(args)
 
 
+def _print_run_totals(result: dict) -> None:
+    print(
+        f"Imported: {result.get('imported', 0)}, "
+        f"Skipped (duplicate): {result.get('skipped_duplicate', 0)}, "
+        f"Deleted from ISP: {result.get('deleted', 0)}"
+    )
+
+
+def _print_rejection_summary(result: dict) -> None:
+    """Rejected count (stdout) and warning (stderr) when a run skipped messages."""
+    if result.get("rejected"):
+        print(f"Rejected by Gmail (left on ISP): {result['rejected']}")
+    if result.get("rejection_warning"):
+        print(f"Warning: {result['rejection_warning']}", file=sys.stderr)
+
+
 def _cmd_run(args: argparse.Namespace) -> None:
     setup_logging()
     config_path = args.config or str(get_config_path())
@@ -130,16 +146,15 @@ def _cmd_run(args: argparse.Namespace) -> None:
         print(f"Config error: {e}", file=sys.stderr)
         sys.exit(1)
     if result.get("error"):
+        # Work done before the failure (imports, deletes, skips recorded earlier in this
+        # run, in this mailbox or another account) already happened, so report it too.
+        if any(result.get(k) for k in ("imported", "skipped_duplicate", "deleted")):
+            _print_run_totals(result)
+        _print_rejection_summary(result)
         print(f"Run error: {result['error']}", file=sys.stderr)
         sys.exit(1)
-    print(
-        f"Imported: {result['imported']}, Skipped (duplicate): {result['skipped_duplicate']}, "
-        f"Deleted from ISP: {result['deleted']}"
-    )
-    if result.get("rejected"):
-        print(f"Rejected by Gmail (left on ISP): {result['rejected']}")
-    if result.get("rejection_warning"):
-        print(f"Warning: {result['rejection_warning']}", file=sys.stderr)
+    _print_run_totals(result)
+    _print_rejection_summary(result)
     if result.get("last_fetch_time"):
         print(f"Last fetch: {result['last_fetch_time']}")
     accounts = result.get("accounts") or []

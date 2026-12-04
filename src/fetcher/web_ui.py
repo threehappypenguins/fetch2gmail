@@ -863,6 +863,13 @@ def _verify_imap_credentials(
         raise ValueError(f"IMAP connection failed: {e}") from e
 
 
+def _primary_changed_to_custom(existing: dict[str, Any] | None, new_mailbox: Any) -> bool:
+    """True when the primary mailbox is a non-INBOX name that differs from the saved one."""
+    prev = primary_mailbox_name(existing) if existing else None
+    now = primary_mailbox_name({"mailbox": new_mailbox})
+    return now != "INBOX" and now != prev
+
+
 def _verify_spam_mailbox_exists(
     host: str,
     port: int,
@@ -1378,12 +1385,16 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
             verify_password: str | None = None
             if acct.password:
                 try:
+                    # Credentials are checked against INBOX, which always exists. A saved
+                    # primary mailbox that has since disappeared must not block saving a
+                    # valid password; a changed custom primary is verified below
+                    # (include_primary) instead.
                     _verify_imap_credentials(
                         host=entry["host"],
                         port=entry["port"],
                         username=entry["username"],
                         password=acct.password,
-                        mailbox=entry["mailbox"],
+                        mailbox="INBOX",
                         use_ssl=entry["use_ssl"],
                     )
                 except ValueError as e:
@@ -1403,9 +1414,7 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                     verify_password = None
             # Primary mailbox is verified only when it changed to a non-INBOX name.
             # Failed folders are created on first rejection, so they are never checked here.
-            prev_primary = primary_mailbox_name(existing) if existing else None
-            primary_now = primary_mailbox_name({"mailbox": entry["mailbox"]})
-            verify_primary = primary_now != "INBOX" and primary_now != prev_primary
+            verify_primary = _primary_changed_to_custom(existing, entry["mailbox"])
             if verify_password:
                 try:
                     _verify_configured_mailboxes(
@@ -1475,13 +1484,18 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                 if update.imap_use_ssl is not None
                 else first.get("use_ssl", True)
             )
+            # Same rule as the per-account save: log in against INBOX, and open the
+            # primary mailbox only when it was just changed to a custom name.
+            check_mailbox = (
+                mailbox if _primary_changed_to_custom(first, mailbox) else "INBOX"
+            )
             try:
                 _verify_imap_credentials(
                     host=host,
                     port=port,
                     username=username,
                     password=update.imap_password,
-                    mailbox=mailbox,
+                    mailbox=check_mailbox,
                     use_ssl=use_ssl,
                 )
             except ValueError as e:
@@ -1762,9 +1776,10 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             ]
         if not targets:
             raise HTTPException(status_code=400, detail="No IMAP accounts configured")
-        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "error": None}
+        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "rejected": 0}
         per: list[dict[str, Any]] = []
         errors: list[str] = []
+        rejection_warnings: list[str] = []
         for aid in targets:
             with _fetch_lock_for(aid):
                 with pause_idle_connection(account_id=aid):
@@ -1778,6 +1793,9 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             totals["imported"] += int(result.get("imported") or 0)
             totals["skipped_duplicate"] += int(result.get("skipped_duplicate") or 0)
             totals["deleted"] += int(result.get("deleted") or 0)
+            totals["rejected"] += int(result.get("rejected") or 0)
+            if result.get("rejection_warning"):
+                rejection_warnings.append(f"{aid}: {result['rejection_warning']}")
             if result.get("error"):
                 errors.append(f"{aid}: {result['error']}")
             _record_spam_folder_warning(aid, result.get("spam_folder_warning"))
@@ -1787,6 +1805,8 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             "imported": totals["imported"],
             "skipped_duplicate": totals["skipped_duplicate"],
             "deleted": totals["deleted"],
+            "rejected": totals["rejected"],
+            "rejection_warning": "; ".join(rejection_warnings) if rejection_warnings else None,
             "accounts": per,
         }
         return out
@@ -2789,12 +2809,15 @@ _APP_JS = r"""
       if (r.status === 401) { location.href = '/'; return; }
       return r.json();
     }).then(function(j) {
+      // Messages Gmail permanently rejected were skipped (and left on the ISP) even
+      // when a later account failed, so report them either way.
+      var rejNote = j.rejected ? ' Gmail rejected ' + j.rejected + ' (left on the ISP; see the account warning below).' : '';
       if (j.error) {
-        msgEl.textContent = 'Error: ' + j.error;
+        msgEl.textContent = 'Error: ' + j.error + rejNote;
         msgEl.className = 'error';
       } else {
-        msgEl.textContent = 'Imported: ' + j.imported + ', Skipped (already in Gmail): ' + j.skipped_duplicate + ', Deleted from ISP: ' + j.deleted + '.';
-        msgEl.className = 'ok';
+        msgEl.textContent = 'Imported: ' + j.imported + ', Skipped (already in Gmail): ' + j.skipped_duplicate + ', Deleted from ISP: ' + j.deleted + '.' + rejNote;
+        msgEl.className = j.rejected ? 'status' : 'ok';
       }
       loadStatus();
       loadLogs();
