@@ -309,6 +309,12 @@ class _DeliverResult:
         A Gmail destination permanently rejected the message after another one
         already has it. Skipping or quarantining it would strand the remaining
         destinations, so callers must leave it retryable.
+
+        ``skip_entire_message`` (no From/Sender/Reply-To) is deliberately excluded even
+        when another destination already has the message. That defect is in the message
+        itself, so every destination fails the same way and a retry can never succeed;
+        treating it as partial would stall the mailbox forever on a message nobody can
+        fix. It is skipped (or quarantined) like any unimportable message instead.
         """
         return (
             not self.all_succeeded

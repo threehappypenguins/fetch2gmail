@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from googleapiclient.errors import HttpError
 
+from fetcher.gmail_client import SkipMessageError
 from fetcher.run import (
     _deliver_to_gmail_destinations,
     gmail_destination_identities,
@@ -744,3 +745,27 @@ def test_transient_failure_after_import_is_not_flagged_permanent_partial(mock_ha
     assert result.destinations_ok == 1
     assert result.permanent_rejection is False
     assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message", side_effect=SkipMessageError("no From"))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822")
+def test_skip_error_after_destination_already_had_it_is_not_partial(mock_has, mock_import):
+    """
+    A missing From fails every destination identically, so a retry can never succeed.
+    It must stay a skip (not a retryable partial) even though dest A already has it.
+    """
+    mock_has.side_effect = ["gid-a", None]
+    result = _deliver_two()
+    assert result.destinations_ok == 1
+    assert result.skip_entire_message is True
+    assert result.permanent_rejection is True
+    assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message", side_effect=SkipMessageError("no From"))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_skip_error_is_raised_by_the_first_destination_so_none_accept_it(mock_has, mock_import):
+    result = _deliver_two()
+    assert result.destinations_ok == 0
+    assert result.skip_entire_message is True
+    assert mock_import.call_count == 1  # stops at the first destination

@@ -86,6 +86,12 @@ def primary_mailbox_name(imap_cfg: dict[str, Any]) -> str:
 
     Non-empty values are returned exactly as configured (no strip or case change)
     so existing state.db watermark keys stay valid.
+
+    Surrounding whitespace is deliberately kept here only as the state key. On the
+    wire and in every comparison (``quote_mailbox``, ``mailbox_identity``, LIST
+    matching, save-time checks, drain de-duplication) it is stripped, exactly as in
+    1.4.2, so a stray space in the config box (``"INBOX "``) still selects INBOX.
+    Sending it unstripped would break such configs after upgrading.
     """
     raw = imap_cfg.get("mailbox")
     if raw is None:

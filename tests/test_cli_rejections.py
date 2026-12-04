@@ -93,6 +93,40 @@ def test_rejections_clear_without_filter_refuses(tmp_path, monkeypatch, capsys):
     store.close()
 
 
+@pytest.mark.parametrize(
+    "extra,named",
+    [
+        (["--account-id", "isp1"], "--account-id"),
+        (["--mailbox", "INBOX"], "--mailbox"),
+        (["--uid", "9"], "--uid"),
+        (["--account-id", "isp1", "--uid", "9"], "--account-id, --uid"),
+    ],
+)
+def test_rejections_clear_all_rejects_conflicting_filters_and_clears_nothing(
+    tmp_path, monkeypatch, capsys, extra, named
+):
+    cfg = _cfg(tmp_path)
+    _seed(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, cfg, "rejections", "clear", "--all", *extra)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "cannot be combined with" in err and named in err
+    # Nothing was removed and the watermark did not move.
+    store = StateStore(tmp_path / "state.db")
+    store.connect()
+    assert store.count_rejections() == 2
+    store.close()
+    assert _watermark(tmp_path) == 10
+
+
+def test_rejections_clear_all_alone_still_clears_everything(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    _seed(tmp_path)
+    _run(monkeypatch, cfg, "rejections", "clear", "--all")
+    assert "Cleared 2" in capsys.readouterr().out
+
+
 def test_rejections_clear_one_uid_rewinds_watermark(tmp_path, monkeypatch, capsys):
     cfg = _cfg(tmp_path)
     _seed(tmp_path)

@@ -701,3 +701,26 @@ def test_partial_delivery_does_not_count_toward_the_streak(state):
     assert result.rejected == 1
     assert state.rejected_uids("INBOX", UV, account_id="isp1") == {1}
     assert state.get_last_processed_uid("INBOX", UV, account_id="isp1") == 1
+
+
+def test_unimportable_message_is_skipped_not_retried_even_if_a_destination_has_it(state):
+    """No-From mail can never reach the other destination; stalling would block the mailbox."""
+    unimportable = _DeliverResult(
+        first_gmail_id=None,
+        all_succeeded=False,
+        any_imported=False,
+        all_already_had=False,
+        skip_entire_message=True,
+        message_id_header="<m@x>",
+        permanent_rejection=True,
+        rejection_reason="no usable From/Sender/Reply-To",
+        destinations_ok=1,
+    )
+    imap = _imap([9, 10])
+    result, _ = _run(state, imap, {9: unimportable, 10: _ok(10)})
+
+    assert result.error is None
+    assert result.rejected == 1
+    assert result.imported == 1
+    assert state.rejected_uids("INBOX", UV, account_id="isp1") == {9}
+    assert state.get_last_processed_uid("INBOX", UV, account_id="isp1") == 10

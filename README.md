@@ -252,7 +252,7 @@ fetch2gmail rejections clear --all
 fetch2gmail rejections clear --account-id default --mailbox INBOX --uid 4212
 ```
 
-`clear` removes matching records and moves each affected watermark back to just below the lowest cleared UID. Messages in that range that were already imported are skipped as duplicates, so nothing is imported twice. Add `--no-rewind` to skip the watermark change. `clear` refuses to run without a filter, so you must pass `--all`, `--account-id`, `--mailbox`, or `--uid`.
+`clear` removes matching records and moves each affected watermark back to just below the lowest cleared UID. Messages in that range that were already imported are skipped as duplicates, so nothing is imported twice. Add `--no-rewind` to skip the watermark change. `clear` refuses to run without a filter, so you must pass `--all`, or any of `--account-id`, `--mailbox`, `--uid`. `--all` clears everything, so it cannot be combined with the narrower filters.
 
 With plain SQL (for example, if the CLI is not available), stop `fetch2gmail` first so an in-flight fetch cannot overwrite the watermark, then delete the records and lower the watermark:
 
@@ -385,7 +385,7 @@ You’ll see messages like "Poller: next fetch in Xs", "Poller: running fetch no
 | `fetch2gmail run` | Run one fetch cycle. |
 | `fetch2gmail run --dry-run` | Connect to ISP and show what would be imported; no Gmail import, no delete. |
 | `fetch2gmail rejections list [--account-id ID] [--mailbox NAME]` | Show messages Gmail permanently rejected (they stay on the ISP and are skipped). |
-| `fetch2gmail rejections clear --all` | Forget rejections so the next run retries them. Also accepts `--account-id`, `--mailbox`, `--uid`, and `--no-rewind`. |
+| `fetch2gmail rejections clear --all` | Forget rejections so the next run retries them. Use `--account-id`, `--mailbox`, and/or `--uid` instead of `--all` to clear a subset (they cannot be combined with `--all`). Also accepts `--no-rewind`. |
 
 **`fetch2gmail serve` — defaults and options**
 

@@ -928,3 +928,30 @@ def test_delete_uid_without_uidplus_preflight_then_expunge():
     assert kinds == ["SEARCH", "STORE", "SEARCH"]
     assert conn.uid.call_args_list[1].args[1:] == ("8", "+FLAGS", "\\Deleted")
     conn.expunge.assert_called_once()
+
+
+def test_whitespace_primary_and_extra_with_same_wire_name_drain_once(tmp_path):
+    """Primary ' Work ' and extra 'Work' are one server mailbox; do not drain it twice."""
+    cfg = _write_cfg(
+        tmp_path,
+        _account(
+            mailbox=" Work ",
+            extra_folders=[{"mailbox": "Work", "labels": ["Work"]}],
+            check_spam_folder=False,
+        ),
+    )
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    with (
+        patch("fetcher.run.ImapImportSession", return_value=mock_imap),
+        patch("fetcher.run._deliver_to_gmail_destinations", return_value=_ok_deliver()),
+    ):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    # The primary's exact configured name is what the session is given (and keys state);
+    # the extra is recognized as the same mailbox and skipped.
+    assert mock_imap.select_mailbox.call_count == 1
+    mock_imap.select_mailbox.assert_called_with(" Work ")

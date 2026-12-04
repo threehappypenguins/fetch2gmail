@@ -367,3 +367,30 @@ def test_mailboxes_to_verify_copy_only_still_checks_junk_override():
         }
     )
     assert names == ["Junk Mail"]
+
+
+# --- surrounding whitespace in the primary mailbox ----------------------------------
+# Contract (unchanged from 1.4.2): the exact configured string is the state key, while
+# the wire name and every comparison strip it, so a stray space still selects the mailbox.
+
+
+def test_whitespace_primary_is_the_state_key_but_stripped_on_the_wire():
+    from fetcher.imap_client import quote_mailbox
+
+    assert primary_mailbox_name({"mailbox": " Work "}) == " Work "
+    assert quote_mailbox(" Work ") == "Work"
+    assert quote_mailbox("INBOX ") == "INBOX"
+    assert quote_mailbox(" Sent Items ") == '"Sent Items"'
+
+
+def test_whitespace_primary_compares_and_verifies_as_the_wire_name():
+    from fetcher.folder_policy import mailbox_identity, same_mailbox
+    from fetcher.junk_folder import mailbox_name_exists
+
+    assert same_mailbox(" Work ", "Work")
+    assert mailbox_identity("INBOX ") == "INBOX"
+    # Save-time check asks for the name that will actually be SELECTed...
+    assert mailboxes_to_verify({"mailbox": " Work ", "check_spam_folder": False}) == ["Work"]
+    # ...and existence matching finds it.
+    assert mailbox_name_exists([((), "/", "Work")], " Work ") is True
+    assert mailbox_name_exists([((), "/", "work")], " Work ") is False  # case still matters

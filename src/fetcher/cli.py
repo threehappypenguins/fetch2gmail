@@ -101,7 +101,9 @@ def main() -> None:
     p_rej_clear.add_argument("--mailbox", default=None, help="Only this ISP mailbox name")
     p_rej_clear.add_argument("--uid", type=int, default=None, help="Only this ISP UID")
     p_rej_clear.add_argument(
-        "--all", action="store_true", help="Clear every persisted rejection (no other filter)"
+        "--all",
+        action="store_true",
+        help="Clear every persisted rejection (cannot be combined with --account-id, --mailbox, or --uid)",
     )
     p_rej_clear.add_argument(
         "--no-rewind",
@@ -213,9 +215,26 @@ def _cmd_rejections(args: argparse.Namespace) -> None:
             print(f"{len(rows)} rejection(s). Clear with: fetch2gmail rejections clear --all")
             return
 
-        has_filter = any(
-            [args.account_id, args.mailbox, args.uid is not None, args.all]
-        )
+        scoped = [
+            flag
+            for flag, given in (
+                ("--account-id", args.account_id is not None),
+                ("--mailbox", args.mailbox is not None),
+                ("--uid", args.uid is not None),
+            )
+            if given
+        ]
+        if args.all and scoped:
+            # --all promises "every rejection"; honoring a narrower filter would
+            # silently clear only a subset, and ignoring it could clear far more
+            # than intended. Make the caller choose.
+            print(
+                f"--all clears every rejection and cannot be combined with "
+                f"{', '.join(scoped)}. Use --all alone, or drop --all and keep the filter(s).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        has_filter = args.all or bool(scoped)
         if not has_filter:
             print(
                 "Refusing to clear without a filter. Use --account-id, --mailbox, --uid, or --all.",
