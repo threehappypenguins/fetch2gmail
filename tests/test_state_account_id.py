@@ -405,3 +405,177 @@ def test_clear_with_no_matches_is_a_noop(tmp_path: Path):
     assert store.clear_rejections(account_id="isp1") == 0
     assert store.get_last_processed_uid("INBOX", 1, account_id="isp1") == 20
     store.close()
+
+
+def _seed_streak(store: StateStore) -> None:
+    for uid in (4, 5, 6):
+        store.record_rejection("INBOX", 7, uid, account_id="a", reason="bad")
+    store.record_rejection("INBOX", 7, 2, account_id="a", reason="earlier")
+    store.record_rejection("INBOX", 7, 5, account_id="b", reason="other account")
+    store.set_last_processed_uid("INBOX", 7, 6, account_id="a")
+
+
+def test_undo_rejection_streak_removes_records_and_restores_watermark(tmp_path: Path):
+    store = StateStore(tmp_path / "state.db")
+    store.connect()
+    _seed_streak(store)
+
+    removed = store.undo_rejection_streak("INBOX", 7, [4, 5, 6], 3, account_id="a")
+
+    assert removed == 3
+    assert store.rejected_uids("INBOX", 7, account_id="a") == {2}
+    assert store.get_last_processed_uid("INBOX", 7, account_id="a") == 3
+    # Other accounts are untouched.
+    assert store.rejected_uids("INBOX", 7, account_id="b") == {5}
+    store.close()
+
+
+def test_undo_rejection_streak_is_all_or_nothing(tmp_path: Path):
+    """A failure while restoring the watermark must not leave the records deleted."""
+    store = StateStore(tmp_path / "state.db")
+    store.connect()
+    _seed_streak(store)
+    real = store._conn
+
+    class FailOnWatermark:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args, **kwargs):
+            if "INTO uid_state" in sql:
+                raise sqlite3.OperationalError("simulated interruption")
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    store._conn = FailOnWatermark(real)
+    with pytest.raises(sqlite3.OperationalError):
+        store.undo_rejection_streak("INBOX", 7, [4, 5, 6], 3, account_id="a")
+    store._conn = real
+
+    # Nothing changed: records are back and the watermark is where it was.
+    assert store.rejected_uids("INBOX", 7, account_id="a") == {2, 4, 5, 6}
+    assert store.get_last_processed_uid("INBOX", 7, account_id="a") == 6
+    store.close()
+
+
+def test_processing_lock_serializes_clear_across_processes_and_allows_other_accounts(
+    tmp_path: Path,
+):
+    """
+    CLI clear_rejections in another process waits for an active account lock on the
+    same account (or --all), while a different account is not blocked.
+    """
+    import os
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+
+    db_path = tmp_path / "state.db"
+    store = StateStore(db_path)
+    store.connect()
+    store.record_rejection("INBOX", 1, 9, account_id="isp1", reason="bad")
+    store.set_last_processed_uid("INBOX", 1, 11, account_id="isp1")
+    store.record_rejection("INBOX", 1, 5, account_id="isp2", reason="bad")
+    store.set_last_processed_uid("INBOX", 1, 7, account_id="isp2")
+
+    helper = (
+        "import sys\n"
+        "from fetcher.state import StateStore\n"
+        "s = StateStore(sys.argv[1])\n"
+        "s.connect()\n"
+        "with s.processing_lock('isp1'):\n"
+        "    sys.stdout.write('LOCKED\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stdin.readline()\n"
+        "    s.set_last_processed_uid('INBOX', 1, 12, account_id='isp1')\n"
+        "s.close()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", helper, str(db_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": src_dir},
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
+
+        # Another account ("isp2") does NOT block while "isp1" is mid-fetch.
+        assert store.clear_rejections(account_id="isp2") == 1
+        assert store.get_last_processed_uid("INBOX", 1, account_id="isp2") == 4
+
+        # Clearing "isp1" AND clearing all accounts both block until child finishes UID 12.
+        done_isp1 = threading.Event()
+        done_all = threading.Event()
+
+        def _clear_isp1():
+            s1 = StateStore(db_path)
+            s1.connect()
+            try:
+                s1.clear_rejections(account_id="isp1", uid=999)  # no-op, still acquires isp1 lock
+                done_isp1.set()
+            finally:
+                s1.close()
+
+        def _clear_all():
+            s2 = StateStore(db_path)
+            s2.connect()
+            try:
+                s2.clear_rejections()
+                done_all.set()
+            finally:
+                s2.close()
+
+        t_isp1 = threading.Thread(target=_clear_isp1)
+        t_all = threading.Thread(target=_clear_all)
+        t_isp1.start()
+        assert not done_isp1.wait(timeout=0.08)
+        t_all.start()
+        assert not done_all.wait(timeout=0.08)
+
+        # Let the child process write UID 12 and release the lock.
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+        t_isp1.join(timeout=5)
+        t_all.join(timeout=5)
+        assert done_isp1.is_set()
+        assert done_all.is_set()
+
+        # Child wrote 12 first, THEN clear_rejections rewound isp1's watermark to 8!
+        assert store.get_last_processed_uid("INBOX", 1, account_id="isp1") == 8
+        assert store.rejected_uids("INBOX", 1, account_id="isp1") == set()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        store.close()
+
+
+def test_processing_lock_reentrant_for_same_account_and_forbids_cross_account_nesting(
+    tmp_path: Path,
+):
+    store = StateStore(tmp_path / "state.db")
+    store.connect()
+    try:
+        with store.processing_lock("isp1"):
+            with store.processing_lock("isp1"):
+                store.record_rejection("INBOX", 1, 9, account_id="isp1")
+                assert store.clear_rejections(account_id="isp1") == 1
+            with pytest.raises(RuntimeError, match="Cannot nest"):
+                with store.processing_lock("isp2"):
+                    pass
+            with pytest.raises(RuntimeError, match="Cannot nest"):
+                with store.processing_lock(None):
+                    pass
+        with store.processing_lock(None):
+            with store.processing_lock("isp1"):
+                pass
+    finally:
+        store.close()
+

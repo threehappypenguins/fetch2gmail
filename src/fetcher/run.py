@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -664,6 +665,16 @@ class _RejectionTally:
         )
 
 
+def _state_processing_lock(state: Any, account_id: str, *, dry_run: bool) -> Any:
+    """Acquire state.processing_lock(account_id) when state provides it (no-op for dry_run)."""
+    if dry_run:
+        return nullcontext()
+    lock_fn = getattr(state, "processing_lock", None)
+    if callable(lock_fn):
+        return lock_fn(account_id)
+    return nullcontext()
+
+
 def _process_mailbox(
     *,
     imap: ImapImportSession,
@@ -696,12 +707,6 @@ def _process_mailbox(
     """
     result = _MailboxProcessResult()
     imap.select_mailbox(mailbox)
-    prefix = log_prefix or ("Copy-all" if not only_new else "")
-    if label_cache is None:
-        label_cache = _GmailLabelCache()
-    explicit_label_ids_by_dest: list[list[str]] | None = None
-    label_pre_resolve_done = False
-
     try:
         result.uid_validity = imap.get_uid_validity()
     except Exception as e:
@@ -709,6 +714,66 @@ def _process_mailbox(
         result.error = str(e)
         result.fatal = True
         return result, gmail_contexts
+
+    # Hold the shared/per-account processing lock across reading the watermark,
+    # searching UIDs, and updating state so concurrent ``clear_rejections`` calls
+    # (including from the CLI in another process) cannot rewind a watermark and
+    # have an in-flight fetch overwrite that rewind.
+    with _state_processing_lock(state, account_id, dry_run=dry_run):
+        return _process_mailbox_locked(
+            result=result,
+            imap=imap,
+            mailbox=mailbox,
+            state=state,
+            account_id=account_id,
+            gmail_accounts=gmail_accounts,
+            config_dir=config_dir,
+            gmail_contexts=gmail_contexts,
+            delete_after_import=delete_after_import,
+            never_mark_spam=never_mark_spam,
+            since_date=since_date,
+            dry_run=dry_run,
+            only_new=only_new,
+            deliver_as_spam=deliver_as_spam,
+            log_prefix=log_prefix,
+            process_for_calendar=process_for_calendar,
+            failed_mailbox=failed_mailbox,
+            archive_mailbox=archive_mailbox,
+            explicit_label_names=explicit_label_names,
+            label_cache=label_cache,
+            on_permanent_rejection=on_permanent_rejection,
+        )
+
+
+def _process_mailbox_locked(
+    *,
+    result: _MailboxProcessResult,
+    imap: ImapImportSession,
+    mailbox: str,
+    state: StateStore,
+    account_id: str,
+    gmail_accounts: list[dict[str, Any]],
+    config_dir: Path,
+    gmail_contexts: list[GmailContext],
+    delete_after_import: bool,
+    never_mark_spam: bool,
+    since_date: Any,
+    dry_run: bool,
+    only_new: bool,
+    deliver_as_spam: bool,
+    log_prefix: str,
+    process_for_calendar: bool,
+    failed_mailbox: str | None,
+    archive_mailbox: str | None,
+    explicit_label_names: list[str] | None,
+    label_cache: _GmailLabelCache | None,
+    on_permanent_rejection: str,
+) -> tuple[_MailboxProcessResult, list[GmailContext]]:
+    prefix = log_prefix or ("Copy-all" if not only_new else "")
+    if label_cache is None:
+        label_cache = _GmailLabelCache()
+    explicit_label_ids_by_dest: list[list[str]] | None = None
+    label_pre_resolve_done = False
 
     last_uid = None
     if only_new:
@@ -937,24 +1002,23 @@ def _process_mailbox(
             if len(streak_uids) + 1 >= REJECTION_STREAK_LIMIT:
                 # Systematic failure (bad label, account problem, or Gmail returning 400
                 # for everything): undo this streak and stop rather than skipping mail.
-                for streak_uid in streak_uids:
-                    state.clear_rejections(
-                        account_id=account_id,
-                        mailbox=mailbox,
-                        uid=streak_uid,
-                        uid_validity=result.uid_validity,
-                        rewind_watermark=False,
-                    )
-                del result.rejection_warnings[len(result.rejection_warnings) - len(streak_uids):]
-                result.rejected -= len(streak_uids)
                 restore_to = (
                     streak_base
                     if streak_base is not None
                     else max(0, streak_uids[0] - 1)
                 )
-                state.set_last_processed_uid(
-                    mailbox, result.uid_validity, restore_to, account_id=account_id
+                # One transaction: drop the streak's records and restore the watermark
+                # together, so an interruption cannot strand messages below the
+                # watermark with no rejection record.
+                state.undo_rejection_streak(
+                    mailbox,
+                    result.uid_validity,
+                    streak_uids,
+                    restore_to,
+                    account_id=account_id,
                 )
+                del result.rejection_warnings[len(result.rejection_warnings) - len(streak_uids):]
+                result.rejected -= len(streak_uids)
                 streak_list = ", ".join(str(u) for u in [*streak_uids, msg.uid])
                 result.error = (
                     f"Stopped after {REJECTION_STREAK_LIMIT} consecutive permanent Gmail "

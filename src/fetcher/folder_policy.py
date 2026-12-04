@@ -355,10 +355,13 @@ def mailboxes_to_verify(
     """
     Mailbox names that must exist on the ISP when saving config.
 
-    Failed folders are not listed: they are created on first use. Archive folders,
-    the junk override, extra folders and (when include_primary) a non-INBOX primary
-    mailbox are verified.
+    Failed folders are not listed: they are created on first use. Archive folders
+    are listed only when delete_after_import is on (copy-only mode never archives,
+    so a stale archive name must not block saving). The junk override, extra
+    folders and (when include_primary) a non-INBOX primary mailbox are always
+    verified.
     """
+    verify_archives = bool(imap_cfg.get("delete_after_import", True))
     names: list[str] = []
     seen: set[str] = set()
 
@@ -376,14 +379,16 @@ def mailboxes_to_verify(
         primary = primary_mailbox_name(imap_cfg)
         if mailbox_identity(primary) != DEFAULT_PRIMARY_MAILBOX:
             _add(primary)
-    _add(imap_cfg.get("archive_mailbox"))
     defaults = _policy_dict(imap_cfg.get("folder_defaults"))
-    _add(defaults.get("archive_mailbox"))
     spam = _policy_dict(imap_cfg.get("spam_policy"))
-    _add(spam.get("archive_mailbox"))
+    if verify_archives:
+        _add(imap_cfg.get("archive_mailbox"))
+        _add(defaults.get("archive_mailbox"))
+        _add(spam.get("archive_mailbox"))
     if bool(imap_cfg.get("check_spam_folder", True)):
         _add(imap_cfg.get("spam_mailbox"))
     for folder in parse_extra_folders(imap_cfg):
         _add(folder.mailbox)
-        _add(folder.archive_mailbox)
+        if verify_archives:
+            _add(folder.archive_mailbox)
     return names

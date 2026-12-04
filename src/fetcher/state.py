@@ -11,9 +11,11 @@ Stores (scoped by account_id):
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
-from contextlib import contextmanager
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -43,12 +45,157 @@ def _schema_lock(db_path: Path) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+class _InProcessRWLock:
+    """Writer-preferring reader/writer lock for threads in one process."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    @contextmanager
+    def shared(self) -> Iterator[None]:
+        with self._cond:
+            while self._writer or self._waiting_writers > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+                if self._waiting_writers == 0 and not self._writer:
+                    self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+_proc_locks_guard = threading.Lock()
+_db_rw_locks: dict[Path, _InProcessRWLock] = {}
+_acct_thread_locks: dict[tuple[Path, str], threading.Lock] = {}
+_held_processing_locks = threading.local()
+
+
+def _get_db_rw_lock(db_key: Path) -> _InProcessRWLock:
+    with _proc_locks_guard:
+        lock = _db_rw_locks.get(db_key)
+        if lock is None:
+            lock = _InProcessRWLock()
+            _db_rw_locks[db_key] = lock
+        return lock
+
+
+def _get_acct_thread_lock(db_key: Path, account_id: str) -> threading.Lock:
+    key = (db_key, account_id)
+    with _proc_locks_guard:
+        lock = _acct_thread_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _acct_thread_locks[key] = lock
+        return lock
+
+
+@contextmanager
+def _flock_file(lock_path: Path, *, exclusive: bool) -> Iterator[None]:
+    """Acquire an OS advisory file lock across processes when fcntl is available."""
+    if fcntl is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(fh.fileno(), mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 class StateStore:
     """Thread-safe SQLite state for UID tracking and hash-based deduplication."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
+
+    @contextmanager
+    def processing_lock(self, account_id: str | None = None) -> Iterator[None]:
+        """
+        Serialize mailbox processing and rejection clearing across threads and processes.
+
+        - When ``account_id`` is given (fetching one account, or clearing one account),
+          acquires a shared DB-level lock plus an exclusive per-account lock, so
+          distinct IMAP accounts can still fetch in parallel.
+        - When ``account_id`` is ``None`` (``clear_rejections`` across all accounts),
+          acquires the DB-level lock exclusively so no account is mid-fetch while
+          watermarks are rewound.
+        """
+        db_key = self._path.resolve()
+        held_all: set[Path] = getattr(_held_processing_locks, "held_all", None)  # type: ignore[assignment]
+        if held_all is None:
+            held_all = set()
+            _held_processing_locks.held_all = held_all
+        held_accts: set[tuple[Path, str]] = getattr(  # type: ignore[assignment]
+            _held_processing_locks, "held_accts", None
+        )
+        if held_accts is None:
+            held_accts = set()
+            _held_processing_locks.held_accts = held_accts
+
+        if db_key in held_all:
+            yield
+            return
+        if account_id is not None and (db_key, account_id) in held_accts:
+            yield
+            return
+        if any(p == db_key for p, _ in held_accts):
+            raise RuntimeError(
+                "Cannot nest a different or all-accounts processing_lock while holding "
+                "a per-account processing_lock on the same thread"
+            )
+
+        all_lock_path = Path(f"{db_key}.processing.lock")
+        rw_lock = _get_db_rw_lock(db_key)
+
+        with ExitStack() as stack:
+            if account_id is None:
+                stack.enter_context(rw_lock.exclusive())
+                stack.enter_context(_flock_file(all_lock_path, exclusive=True))
+                held_all.add(db_key)
+                try:
+                    yield
+                finally:
+                    held_all.discard(db_key)
+            else:
+                acct_digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:16]
+                acct_lock_path = Path(f"{db_key}.account.{acct_digest}.lock")
+                stack.enter_context(rw_lock.shared())
+                stack.enter_context(_flock_file(all_lock_path, exclusive=False))
+                stack.enter_context(_get_acct_thread_lock(db_key, account_id))
+                stack.enter_context(_flock_file(acct_lock_path, exclusive=True))
+                held_accts.add((db_key, account_id))
+                try:
+                    yield
+                finally:
+                    held_accts.discard((db_key, account_id))
 
     def connect(self) -> None:
         if self._conn is not None:
@@ -659,39 +806,97 @@ class StateStore:
         assert self._conn is not None
         clauses, params = self._rejection_filter(account_id, mailbox, uid, uid_validity)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"""
-            SELECT account_id, mailbox, uid_validity, MIN(uid), COUNT(*)
-            FROM rejected_messages {where}
-            GROUP BY account_id, mailbox, uid_validity
-            """,
-            params,
-        ).fetchall()
-        if not rows:
-            return 0
-        removed = 0
-        for acct, mb, uv, min_uid, count in rows:
-            if rewind_watermark:
-                state_row = self._conn.execute(
-                    """
-                    SELECT last_processed_uid FROM uid_state
-                    WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+        with self.processing_lock(account_id):
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT account_id, mailbox, uid_validity, MIN(uid), COUNT(*)
+                    FROM rejected_messages {where}
+                    GROUP BY account_id, mailbox, uid_validity
                     """,
-                    (acct, mb, uv),
-                ).fetchone()
-                if state_row is not None and int(state_row[0]) >= int(min_uid):
-                    self._conn.execute(
-                        """
-                        UPDATE uid_state
-                        SET last_processed_uid = ?, updated_at = datetime('now', 'localtime')
-                        WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
-                        """,
-                        (max(0, int(min_uid) - 1), acct, mb, uv),
-                    )
-            removed += int(count)
-        cur = self._conn.execute(f"DELETE FROM rejected_messages {where}", params)
-        self._conn.commit()
-        return int(cur.rowcount or removed)
+                    params,
+                ).fetchall()
+                if not rows:
+                    self._conn.commit()
+                    return 0
+                removed = 0
+                for acct, mb, uv, min_uid, count in rows:
+                    if rewind_watermark:
+                        state_row = self._conn.execute(
+                            """
+                            SELECT last_processed_uid FROM uid_state
+                            WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+                            """,
+                            (acct, mb, uv),
+                        ).fetchone()
+                        if state_row is not None and int(state_row[0]) >= int(min_uid):
+                            self._conn.execute(
+                                """
+                                UPDATE uid_state
+                                SET last_processed_uid = ?, updated_at = datetime('now', 'localtime')
+                                WHERE account_id = ? AND mailbox = ? AND uid_validity = ?
+                                """,
+                                (max(0, int(min_uid) - 1), acct, mb, uv),
+                            )
+                    removed += int(count)
+                cur = self._conn.execute(f"DELETE FROM rejected_messages {where}", params)
+                self._conn.commit()
+                return int(cur.rowcount or removed)
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def undo_rejection_streak(
+        self,
+        mailbox: str,
+        uid_validity: int,
+        uids: list[int],
+        restore_to: int,
+        *,
+        account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> int:
+        """
+        Undo a run of skip-mode rejections: delete their records and restore the
+        watermark in ONE transaction.
+
+        Deleting the records without lowering the watermark (or the reverse, in
+        separate commits) could leave messages below the watermark with no
+        rejection record, so neither incremental fetching nor ``clear_rejections``
+        would retry them. On any error the whole change is rolled back.
+        Returns the number of rejection rows removed.
+        """
+        self.connect()
+        assert self._conn is not None
+        try:
+            removed = 0
+            for uid in uids:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM rejected_messages
+                    WHERE account_id = ? AND mailbox = ? AND uid_validity = ? AND uid = ?
+                    """,
+                    (account_id, mailbox, uid_validity, int(uid)),
+                )
+                removed += int(cur.rowcount or 0)
+            self._conn.execute(
+                """
+                INSERT INTO uid_state
+                    (account_id, mailbox, uid_validity, last_processed_uid, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+                ON CONFLICT (account_id, mailbox, uid_validity) DO UPDATE SET
+                    last_processed_uid = excluded.last_processed_uid,
+                    updated_at = datetime('now', 'localtime')
+                """,
+                (account_id, mailbox, uid_validity, int(restore_to)),
+            )
+            self._conn.commit()
+            return removed
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def get_last_fetch_time_any(
         self,

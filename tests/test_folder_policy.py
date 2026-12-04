@@ -331,3 +331,39 @@ def test_mailboxes_to_verify_never_lists_failed_folders():
         }
     )
     assert names == ["Sent"]
+
+
+_ARCHIVE_CFG = {
+    "check_spam_folder": False,
+    "archive_mailbox": "Done",
+    "folder_defaults": {"archive_mailbox": "DefaultDone"},
+    "spam_policy": {"archive_mailbox": "JunkDone"},
+    "extra_folders": [{"mailbox": "Work", "archive_mailbox": "WorkDone"}],
+}
+
+
+def test_mailboxes_to_verify_includes_archives_when_delete_after_import_on():
+    expected = ["Done", "DefaultDone", "JunkDone", "Work", "WorkDone"]
+    assert mailboxes_to_verify({**_ARCHIVE_CFG, "delete_after_import": True}) == expected
+    # Unset means on (same default as the run path).
+    assert mailboxes_to_verify(dict(_ARCHIVE_CFG)) == expected
+
+
+def test_mailboxes_to_verify_skips_archives_when_delete_after_import_off():
+    names = mailboxes_to_verify(
+        {**_ARCHIVE_CFG, "delete_after_import": False, "mailbox": "Inbox2"}
+    )
+    # Archive folders are unused in copy-only mode; primary and extra folders still count.
+    assert names == ["Inbox2", "Work"]
+
+
+def test_mailboxes_to_verify_copy_only_still_checks_junk_override():
+    names = mailboxes_to_verify(
+        {
+            "delete_after_import": False,
+            "check_spam_folder": True,
+            "spam_mailbox": "Junk Mail",
+            "archive_mailbox": "Done",
+        }
+    )
+    assert names == ["Junk Mail"]

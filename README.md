@@ -254,7 +254,7 @@ fetch2gmail rejections clear --account-id default --mailbox INBOX --uid 4212
 
 `clear` removes matching records and moves each affected watermark back to just below the lowest cleared UID. Messages in that range that were already imported are skipped as duplicates, so nothing is imported twice. Add `--no-rewind` to skip the watermark change. `clear` refuses to run without a filter, so you must pass `--all`, `--account-id`, `--mailbox`, or `--uid`.
 
-With plain SQL (for example, if the CLI is not available), delete the records and lower the watermark yourself:
+With plain SQL (for example, if the CLI is not available), stop `fetch2gmail` first so an in-flight fetch cannot overwrite the watermark, then delete the records and lower the watermark:
 
 ```sql
 -- what is recorded

@@ -487,3 +487,159 @@ def test_streak_undo_removes_only_streak_warnings_and_keeps_earlier_skips(state)
     assert state.rejected_uids("INBOX", UV, account_id="isp1") == {1}
     # Watermark goes back to the last clean UID (the import at uid 2).
     assert state.get_last_processed_uid("INBOX", UV, account_id="isp1") == 2
+
+
+def test_clear_rejections_during_active_fetch_does_not_lose_retry(tmp_path):
+    """
+    Regression: if rejections are cleared while _process_mailbox is importing a
+    higher UID, clear_rejections must wait for the fetch to finish so UID 11's
+    watermark write does not overwrite the rewind to 8 and strand UID 9.
+    """
+    import threading
+
+    db_path = tmp_path / "state.db"
+    seed = StateStore(db_path)
+    seed.connect()
+    seed.record_rejection("INBOX", UV, 9, account_id="isp1", reason="bad")
+    seed.record_import("hash-10", "g10", "INBOX", UV, 10, account_id="isp1")
+    seed.set_last_processed_uid("INBOX", UV, 10, account_id="isp1")
+    seed.close()
+
+    in_delivery = threading.Event()
+    allow_finish = threading.Event()
+    clear_started = threading.Event()
+    clear_done = threading.Event()
+    all_uids_on_server = [9, 10, 11]
+
+    def _search_uids(last_processed_uid=None, since=None):
+        if last_processed_uid is None:
+            return list(all_uids_on_server)
+        return [u for u in all_uids_on_server if u > last_processed_uid]
+
+    imap1 = MagicMock(name="imap1")
+    imap1.get_uid_validity.return_value = UV
+    imap1.search_uids.side_effect = _search_uids
+    imap1.fetch_uid.side_effect = lambda uid, _uv: _msg(uid)
+
+    def _slow_deliver(**kwargs):
+        uid = kwargs["uid"]
+        if uid == 11:
+            in_delivery.set()
+            assert allow_finish.wait(timeout=5)
+        return _ok(uid)
+
+    cleared_count: list[int] = []
+
+    def _run_clear():
+        clear_store = StateStore(db_path)
+        clear_store.connect()
+        try:
+            clear_started.set()
+            cleared_count.append(clear_store.clear_rejections(account_id="isp1"))
+            clear_done.set()
+        finally:
+            clear_store.close()
+
+    clear_thread = threading.Thread(target=_run_clear)
+    try:
+        with patch("fetcher.run._deliver_to_gmail_destinations", side_effect=_slow_deliver):
+            fetch_res_holder: list = []
+
+            def _run_fetch():
+                fetch_store = StateStore(db_path)
+                fetch_store.connect()
+                try:
+                    res, _ = _process_mailbox(
+                        imap=imap1,
+                        mailbox="INBOX",
+                        state=fetch_store,
+                        account_id="isp1",
+                        gmail_accounts=[],
+                        config_dir=Path("."),
+                        gmail_contexts=_ctx(),
+                        delete_after_import=False,
+                        never_mark_spam=True,
+                        since_date=None,
+                        dry_run=False,
+                        only_new=True,
+                    )
+                    fetch_res_holder.append(res)
+                finally:
+                    fetch_store.close()
+
+            fetch_thread = threading.Thread(target=_run_fetch)
+            fetch_thread.start()
+            assert in_delivery.wait(timeout=5)
+
+            # Start clear while UID 11 is mid-delivery; it must block until fetch finishes.
+            clear_thread.start()
+            assert clear_started.wait(timeout=5)
+            assert not clear_done.wait(timeout=0.08)
+
+            allow_finish.set()
+            fetch_thread.join(timeout=5)
+            clear_thread.join(timeout=5)
+
+        assert clear_done.is_set()
+        assert cleared_count == [1]
+        assert fetch_res_holder[0].imported == 1
+
+        check_store = StateStore(db_path)
+        check_store.connect()
+        try:
+            # After both complete, watermark is rewound to 8 (not overwritten with 11).
+            assert check_store.get_last_processed_uid("INBOX", UV, account_id="isp1") == 8
+            assert check_store.rejected_uids("INBOX", UV, account_id="isp1") == set()
+
+            # Next incremental fetch searches > 8 and retries UID 9!
+            imap2 = MagicMock(name="imap2")
+            imap2.get_uid_validity.return_value = UV
+            imap2.search_uids.side_effect = _search_uids
+            imap2.fetch_uid.side_effect = lambda uid, _uv: _msg(uid)
+            deliver2 = MagicMock(
+                side_effect=_deliver(
+                    {
+                        9: _ok(9),
+                        10: _DeliverResult(
+                            first_gmail_id="g10",
+                            all_succeeded=True,
+                            any_imported=False,
+                            all_already_had=True,
+                            skip_entire_message=False,
+                            message_id_header="<m10@x>",
+                        ),
+                        11: _DeliverResult(
+                            first_gmail_id="g11",
+                            all_succeeded=True,
+                            any_imported=False,
+                            all_already_had=True,
+                            skip_entire_message=False,
+                            message_id_header="<m11@x>",
+                        ),
+                    }
+                )
+            )
+            with patch("fetcher.run._deliver_to_gmail_destinations", deliver2):
+                res2, _ = _process_mailbox(
+                    imap=imap2,
+                    mailbox="INBOX",
+                    state=check_store,
+                    account_id="isp1",
+                    gmail_accounts=[],
+                    config_dir=Path("."),
+                    gmail_contexts=_ctx(),
+                    delete_after_import=False,
+                    never_mark_spam=True,
+                    since_date=None,
+                    dry_run=False,
+                    only_new=True,
+                )
+            retried_uids = [c.kwargs["uid"] for c in deliver2.call_args_list]
+            assert 9 in retried_uids
+            assert res2.imported == 1
+            assert check_store.get_last_processed_uid("INBOX", UV, account_id="isp1") == 11
+        finally:
+            check_store.close()
+    finally:
+        allow_finish.set()
+

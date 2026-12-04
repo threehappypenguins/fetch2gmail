@@ -1231,11 +1231,17 @@ def _account_labels_for_save(
 def _rejection_mode_for_save(
     acct: "ImapAccountUpdate", existing: dict[str, Any] | None
 ) -> str | None:
-    """on_permanent_rejection from the payload, or the saved value when omitted."""
+    """on_permanent_rejection from the payload, or the saved value when omitted.
+
+    A saved value is normalized with the same resolver the run path uses, so values
+    such as " STOP " keep meaning stop instead of being dropped (which would enable
+    skips). Nothing is written when the account never set the key.
+    """
     if "on_permanent_rejection" in acct.model_fields_set:
         return acct.on_permanent_rejection
-    prev = (existing or {}).get("on_permanent_rejection")
-    return prev if prev in ("skip", "stop") else None
+    if existing is None or existing.get("on_permanent_rejection") is None:
+        return None
+    return on_permanent_rejection_mode(existing)
 
 
 def _validate_imap_accounts_routing(
@@ -2837,6 +2843,8 @@ _APP_JS = r"""
           process_for_calendar: a.process_for_calendar == null ? null : a.process_for_calendar,
           failed_mailbox: a.failed_mailbox || null,
           archive_mailbox: a.archive_mailbox || null,
+          labels: a.labels,
+          on_permanent_rejection: a.on_permanent_rejection,
           folder_defaults: a.folder_defaults || null,
           spam_policy: a.spam_policy || null,
           extra_folders: a.extra_folders || [],

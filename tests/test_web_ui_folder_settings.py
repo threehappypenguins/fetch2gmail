@@ -145,6 +145,31 @@ def test_explicit_rejection_mode_is_saved(web_cfg):
     assert _saved(path)["on_permanent_rejection"] == "skip"
 
 
+@pytest.mark.parametrize("saved", [" STOP ", "Stop", "stop"])
+def test_stale_payload_keeps_stop_mode_even_when_saved_value_is_not_canonical(web_cfg, saved):
+    """The run path treats these as stop; a stale-tab save must not turn them into skip."""
+    write, _ = web_cfg
+    path = write(_existing_cfg(on_permanent_rejection=saved))
+    api_config_update(MagicMock(), _update(mailbox="INBOX"))
+    assert _saved(path)["on_permanent_rejection"] == "stop"
+
+
+def test_stale_payload_does_not_write_a_mode_when_none_was_saved(web_cfg):
+    write, _ = web_cfg
+    cfg = _existing_cfg()
+    del cfg["imap_accounts"][0]["on_permanent_rejection"]
+    path = write(cfg)
+    api_config_update(MagicMock(), _update(mailbox="INBOX"))
+    assert _saved(path)["on_permanent_rejection"] is None
+
+
+def test_stale_payload_normalizes_saved_skip_variants(web_cfg):
+    write, _ = web_cfg
+    path = write(_existing_cfg(on_permanent_rejection=" Skip "))
+    api_config_update(MagicMock(), _update(mailbox="INBOX"))
+    assert _saved(path)["on_permanent_rejection"] == "skip"
+
+
 def test_invalid_rejection_mode_is_rejected_by_model():
     with pytest.raises(ValidationError):
         ImapAccountUpdate(
@@ -309,3 +334,17 @@ def test_rejection_state_is_separate_per_account():
     _record_rejection_result("rej-b", {"rejected": 0, "rejection_warning": None})
     assert _rejection_state_for("rej-a") == (1, "a")
     assert _rejection_state_for("rej-b") == (0, None)
+
+
+# --- Save button payload forwards the new per-account fields ----------------------
+
+
+def test_save_handler_forwards_labels_and_rejection_mode():
+    """The Save handler rebuilds each account entry; it must not drop these fields."""
+    js = web_ui._APP_JS
+    start = js.index("document.getElementById('btnSave').onclick")
+    end = js.index("if (a.password) entry.password", start)
+    block = js[start:end]
+    # Forwarded as-is so null (default) stays distinct from [] (no labels).
+    assert "labels: a.labels," in block
+    assert "on_permanent_rejection: a.on_permanent_rejection," in block
