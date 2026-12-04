@@ -6,6 +6,10 @@ config.json
 *.db
 state.db
 *.schema.lock
+*.processing.lock
+*.account.*.lock
+*.db-wal
+*.db-shm
 credentials.json
 token*.json
 *.pem
