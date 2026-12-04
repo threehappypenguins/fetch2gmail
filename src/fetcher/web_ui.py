@@ -13,7 +13,7 @@ import threading
 import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Request
 from fastapi import FastAPI, HTTPException
@@ -40,6 +40,7 @@ from .gmail_client import get_gmail_service
 from .idle_watcher import pause_idle_connection, watcher_loop
 from .imap_client import get_uid_validity
 from .log_buffer import get_recent_logs, install_log_buffer
+from .folder_policy import on_permanent_rejection_mode, parse_labels, primary_mailbox_name
 from .run import destination_keys_for_token_invalidation, run_once, run_copy_all, setup_logging
 from .state import StateStore
 from .ui_auth import create_ui_auth, load_ui_auth, verify_ui_auth
@@ -75,6 +76,33 @@ def _spam_folder_warning_for(account_id: str) -> str | None:
     aid = (account_id or DEFAULT_IMAP_ACCOUNT_ID).strip() or DEFAULT_IMAP_ACCOUNT_ID
     with _spam_folder_warnings_lock:
         return _spam_folder_warnings.get(aid)
+
+
+# Per IMAP account_id: messages Gmail permanently rejected in the latest run (left on the ISP).
+_rejection_state: dict[str, tuple[int, str | None]] = {}
+_rejection_state_lock = threading.Lock()
+
+
+def _record_rejection_result(account_id: str, result: dict[str, Any] | None) -> None:
+    """Keep the latest run's rejected count and warning text for one IMAP account."""
+    aid = (account_id or DEFAULT_IMAP_ACCOUNT_ID).strip() or DEFAULT_IMAP_ACCOUNT_ID
+    data = result or {}
+    try:
+        count = int(data.get("rejected") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    warning = data.get("rejection_warning") or None
+    with _rejection_state_lock:
+        if count or warning:
+            _rejection_state[aid] = (count, str(warning) if warning else None)
+        else:
+            _rejection_state.pop(aid, None)
+
+
+def _rejection_state_for(account_id: str) -> tuple[int, str | None]:
+    aid = (account_id or DEFAULT_IMAP_ACCOUNT_ID).strip() or DEFAULT_IMAP_ACCOUNT_ID
+    with _rejection_state_lock:
+        return _rejection_state.get(aid, (0, None))
 
 
 def _fetch_lock_for(account_id: str) -> threading.Lock:
@@ -118,7 +146,7 @@ def _load_imap_settings_for_account(account_id: str) -> dict[str, Any] | None:
         "port": int(imap.get("port", 993)),
         "username": imap["username"],
         "password": imap["password"],
-        "mailbox": imap.get("mailbox") or "INBOX",
+        "mailbox": primary_mailbox_name(imap),
         "use_ssl": bool(imap.get("use_ssl", True)),
         "use_idle": bool(imap.get("use_idle", True)),
         "idle_refresh_minutes": max(1, int(imap.get("idle_refresh_minutes", 25))),
@@ -181,6 +209,7 @@ def _watcher_on_fetch_for(account_id: str) -> bool:
         _record_spam_folder_warning(
             account_id, result.get("spam_folder_warning")  # type: ignore[arg-type]
         )
+        _record_rejection_result(account_id, result)
         if result.get("error"):
             logger.warning(
                 "Background fetch error [%s]: %s", account_id, result["error"]
@@ -423,6 +452,8 @@ class FolderPolicyFields(BaseModel):
     process_for_calendar: bool | None = None
     failed_mailbox: str | None = None
     archive_mailbox: str | None = None
+    # Only used for spam_policy (junk). None = default SPAM label; [] = no labels.
+    labels: list[str] | None = None
 
 
 class ExtraFolderFields(BaseModel):
@@ -452,6 +483,7 @@ def _policy_from_cfg(raw: Any, *, junk: bool = False) -> FolderPolicyFields:
         process_for_calendar=None if cal is None else bool(cal),
         failed_mailbox=_opt_mailbox(data.get("failed_mailbox")),
         archive_mailbox=_opt_mailbox(data.get("archive_mailbox")),
+        labels=parse_labels(data.get("labels")) if junk else None,
     )
 
 
@@ -486,15 +518,31 @@ def _extra_folders_from_cfg(raw: Any) -> list[ExtraFolderFields]:
     return [row for row in out if row.mailbox]
 
 
-def _dump_policy(policy: FolderPolicyFields | None) -> dict[str, Any]:
+def _dump_policy(
+    policy: FolderPolicyFields | None,
+    *,
+    junk: bool = False,
+    prev: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialize a folder policy for config.json.
+
+    For junk, ``labels`` is written only when the browser sent it. Stale tab payloads
+    that omit ``labels`` keep the value already in ``prev`` (existing config).
+    """
     if policy is None:
         policy = FolderPolicyFields()
-    return {
+    out: dict[str, Any] = {
         "never_mark_spam": policy.never_mark_spam,
         "process_for_calendar": policy.process_for_calendar,
         "failed_mailbox": _opt_mailbox(policy.failed_mailbox),
         "archive_mailbox": _opt_mailbox(policy.archive_mailbox),
     }
+    if junk:
+        if "labels" in policy.model_fields_set:
+            out["labels"] = parse_labels(policy.labels)
+        else:
+            out["labels"] = parse_labels((prev or {}).get("labels"))
+    return out
 
 
 def _dump_extra_folders(rows: list[ExtraFolderFields] | None) -> list[dict[str, Any]]:
@@ -549,6 +597,10 @@ class ImapAccountSafe(BaseModel):
     process_for_calendar: bool | None = None
     failed_mailbox: str | None = None
     archive_mailbox: str | None = None
+    # Primary mailbox Gmail labels (None = default INBOX/ISP label behavior).
+    labels: list[str] | None = None
+    # "skip" (default) or "stop" (1.4.2 blocking behavior) for permanent Gmail rejections.
+    on_permanent_rejection: str = "skip"
     folder_defaults: FolderPolicyFields = FolderPolicyFields()
     spam_policy: FolderPolicyFields = FolderPolicyFields(
         never_mark_spam=True, process_for_calendar=False
@@ -557,6 +609,9 @@ class ImapAccountSafe(BaseModel):
     password_env: str = "IMAP_PASSWORD"
     password_set: bool = False
     gmail_token_paths: list[str] = []
+    # Latest run's permanent-rejection count and UI warning (None when clean).
+    rejected_count: int = 0
+    rejection_warning: str | None = None
 
 
 class GmailConfigSafe(BaseModel):
@@ -746,12 +801,17 @@ def _imap_account_to_safe(acct: dict[str, Any]) -> ImapAccountSafe:
         spam_mailbox = None
     else:
         spam_mailbox = str(raw_spam).strip() or None
+    rejected_count, rejection_warning = _rejection_state_for(acct_id)
     return ImapAccountSafe(
         id=acct_id,
         host=acct.get("host", ""),
         port=int(acct.get("port", 993)),
         username=acct.get("username", ""),
-        mailbox=acct.get("mailbox", "INBOX"),
+        mailbox=primary_mailbox_name(acct),
+        labels=parse_labels(acct.get("labels")),
+        on_permanent_rejection=on_permanent_rejection_mode(acct),
+        rejected_count=rejected_count,
+        rejection_warning=rejection_warning,
         use_ssl=bool(acct.get("use_ssl", True)),
         delete_after_import=bool(acct.get("delete_after_import", True)),
         since_date=acct.get("since_date"),
@@ -803,6 +863,13 @@ def _verify_imap_credentials(
         raise ValueError(f"IMAP connection failed: {e}") from e
 
 
+def _primary_changed_to_custom(existing: dict[str, Any] | None, new_mailbox: Any) -> bool:
+    """True when the primary mailbox is a non-INBOX name that differs from the saved one."""
+    prev = primary_mailbox_name(existing) if existing else None
+    now = primary_mailbox_name({"mailbox": new_mailbox})
+    return now != "INBOX" and now != prev
+
+
 def _verify_spam_mailbox_exists(
     host: str,
     port: int,
@@ -843,13 +910,20 @@ def _verify_configured_mailboxes(
     password: str,
     imap_cfg: dict[str, Any],
     use_ssl: bool = True,
+    *,
+    include_primary: bool = False,
 ) -> None:
-    """Raise ValueError if a configured source, failed, or archive mailbox is missing."""
+    """Raise ValueError if a configured source, archive, or extra mailbox is missing.
+
+    The primary mailbox is checked only when the caller says it changed to a non-INBOX
+    name (``include_primary``). Failed folders are never checked here: they are created
+    on the first rejection instead.
+    """
     from .folder_policy import mailboxes_to_verify
     from .imap_client import ImapImportSession
     from .run import spam_folder_override_missing_msg
 
-    names = mailboxes_to_verify(imap_cfg)
+    names = mailboxes_to_verify(imap_cfg, include_primary=include_primary)
     if not names:
         return
     try:
@@ -1038,6 +1112,9 @@ class ImapAccountUpdate(BaseModel):
     process_for_calendar: bool | None = None
     failed_mailbox: str | None = None
     archive_mailbox: str | None = None
+    # Omitted (not in model_fields_set) keeps the saved value: stale tabs must not wipe it.
+    labels: list[str] | None = None
+    on_permanent_rejection: Literal["skip", "stop"] | None = None
     folder_defaults: FolderPolicyFields | None = None
     spam_policy: FolderPolicyFields | None = None
     extra_folders: list[ExtraFolderFields] = []
@@ -1149,6 +1226,31 @@ def api_setup(request: Request, body: SetupBody) -> dict[str, str]:
     return {"status": "ok", "message": "Config created. Connect Gmail next."}
 
 
+def _account_labels_for_save(
+    acct: "ImapAccountUpdate", existing: dict[str, Any] | None
+) -> list[str] | None:
+    """Labels from the payload, or the saved value when the (stale) payload omits them."""
+    if "labels" in acct.model_fields_set:
+        return parse_labels(acct.labels)
+    return parse_labels((existing or {}).get("labels"))
+
+
+def _rejection_mode_for_save(
+    acct: "ImapAccountUpdate", existing: dict[str, Any] | None
+) -> str | None:
+    """on_permanent_rejection from the payload, or the saved value when omitted.
+
+    A saved value is normalized with the same resolver the run path uses, so values
+    such as " STOP " keep meaning stop instead of being dropped (which would enable
+    skips). Nothing is written when the account never set the key.
+    """
+    if "on_permanent_rejection" in acct.model_fields_set:
+        return acct.on_permanent_rejection
+    if existing is None or existing.get("on_permanent_rejection") is None:
+        return None
+    return on_permanent_rejection_mode(existing)
+
+
 def _validate_imap_accounts_routing(
     imap_accounts: list[dict[str, Any]], gmail_accounts: list[dict[str, Any]]
 ) -> None:
@@ -1245,13 +1347,17 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                     )
             existing = existing_by_id.get(acct_id)
             password_env = effective_password_env(acct_id, existing)
+            prev_spam_raw = (existing or {}).get("spam_policy")
+            prev_spam: dict[str, Any] = prev_spam_raw if isinstance(prev_spam_raw, dict) else {}
             entry: dict[str, Any] = {
                 "id": acct_id,
                 "host": acct.host,
                 "port": int(acct.port),
                 "username": acct.username,
                 "password_env": password_env,
-                "mailbox": acct.mailbox or "INBOX",
+                "mailbox": primary_mailbox_name({"mailbox": acct.mailbox}),
+                "labels": _account_labels_for_save(acct, existing),
+                "on_permanent_rejection": _rejection_mode_for_save(acct, existing),
                 "use_ssl": bool(acct.use_ssl),
                 "delete_after_import": bool(acct.delete_after_import),
                 "never_mark_spam": bool(acct.never_mark_spam),
@@ -1261,13 +1367,14 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                 "failed_mailbox": _opt_mailbox(acct.failed_mailbox),
                 "archive_mailbox": _opt_mailbox(acct.archive_mailbox),
                 "folder_defaults": _dump_policy(acct.folder_defaults),
-                "spam_policy": _dump_policy(acct.spam_policy)
+                "spam_policy": _dump_policy(acct.spam_policy, junk=True, prev=prev_spam)
                 if acct.spam_policy is not None
                 else {
                     "never_mark_spam": True,
                     "process_for_calendar": False,
                     "failed_mailbox": None,
                     "archive_mailbox": None,
+                    "labels": parse_labels(prev_spam.get("labels")),
                 },
                 "extra_folders": _dump_extra_folders(acct.extra_folders),
                 "use_idle": bool(acct.use_idle),
@@ -1278,12 +1385,16 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
             verify_password: str | None = None
             if acct.password:
                 try:
+                    # Credentials are checked against INBOX, which always exists. A saved
+                    # primary mailbox that has since disappeared must not block saving a
+                    # valid password; a changed custom primary is verified below
+                    # (include_primary) instead.
                     _verify_imap_credentials(
                         host=entry["host"],
                         port=entry["port"],
                         username=entry["username"],
                         password=acct.password,
-                        mailbox=entry["mailbox"],
+                        mailbox="INBOX",
                         use_ssl=entry["use_ssl"],
                     )
                 except ValueError as e:
@@ -1301,6 +1412,9 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                     verify_password = resolved_acct.get("password") or None
                 except Exception:  # noqa: BLE001
                     verify_password = None
+            # Primary mailbox is verified only when it changed to a non-INBOX name.
+            # Failed folders are created on first rejection, so they are never checked here.
+            verify_primary = _primary_changed_to_custom(existing, entry["mailbox"])
             if verify_password:
                 try:
                     _verify_configured_mailboxes(
@@ -1310,6 +1424,7 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                         password=verify_password,
                         imap_cfg=entry,
                         use_ssl=entry["use_ssl"],
+                        include_primary=verify_primary,
                     )
                 except ValueError as e:
                     msg = str(e)
@@ -1369,13 +1484,18 @@ def api_config_update(request: Request, update: ConfigUpdate) -> dict[str, str]:
                 if update.imap_use_ssl is not None
                 else first.get("use_ssl", True)
             )
+            # Same rule as the per-account save: log in against INBOX, and open the
+            # primary mailbox only when it was just changed to a custom name.
+            check_mailbox = (
+                mailbox if _primary_changed_to_custom(first, mailbox) else "INBOX"
+            )
             try:
                 _verify_imap_credentials(
                     host=host,
                     port=port,
                     username=username,
                     password=update.imap_password,
-                    mailbox=mailbox,
+                    mailbox=check_mailbox,
                     use_ssl=use_ssl,
                 )
             except ValueError as e:
@@ -1592,15 +1712,17 @@ def api_fetch(
             _record_spam_folder_warning(
                 account_id, result.get("spam_folder_warning")
             )
+            _record_rejection_result(account_id, result)
             return result
         # All accounts (each under its own fetch lock / IDLE pause)
         cfg = load_config(path, resolve_password=False)
         accounts = get_imap_accounts(cfg)
         if not accounts:
             raise HTTPException(status_code=400, detail="No IMAP accounts configured")
-        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0}
+        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "rejected": 0}
         per: list[dict[str, Any]] = []
         errors: list[str] = []
+        rejection_warnings: list[str] = []
         last_fetch_time: str | None = None
         for acct in accounts:
             aid = str(acct.get("id") or DEFAULT_IMAP_ACCOUNT_ID)
@@ -1611,16 +1733,22 @@ def api_fetch(
             totals["imported"] += int(result.get("imported") or 0)
             totals["skipped_duplicate"] += int(result.get("skipped_duplicate") or 0)
             totals["deleted"] += int(result.get("deleted") or 0)
+            totals["rejected"] += int(result.get("rejected") or 0)
+            if result.get("rejection_warning"):
+                rejection_warnings.append(f"{aid}: {result['rejection_warning']}")
             if result.get("last_fetch_time"):
                 last_fetch_time = str(result["last_fetch_time"])
             if result.get("error"):
                 errors.append(f"{aid}: {result['error']}")
             _record_spam_folder_warning(aid, result.get("spam_folder_warning"))
+            _record_rejection_result(aid, result)
         return {
             "error": "; ".join(errors) if errors else None,
             "imported": totals["imported"],
             "skipped_duplicate": totals["skipped_duplicate"],
             "deleted": totals["deleted"],
+            "rejected": totals["rejected"],
+            "rejection_warning": "; ".join(rejection_warnings) if rejection_warnings else None,
             "last_fetch_time": last_fetch_time,
             "accounts": per,
         }
@@ -1648,9 +1776,10 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             ]
         if not targets:
             raise HTTPException(status_code=400, detail="No IMAP accounts configured")
-        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "error": None}
+        totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "rejected": 0}
         per: list[dict[str, Any]] = []
         errors: list[str] = []
+        rejection_warnings: list[str] = []
         for aid in targets:
             with _fetch_lock_for(aid):
                 with pause_idle_connection(account_id=aid):
@@ -1664,14 +1793,20 @@ def api_fetch_copy_all(request: Request, body: CopyAllBody) -> dict[str, Any]:
             totals["imported"] += int(result.get("imported") or 0)
             totals["skipped_duplicate"] += int(result.get("skipped_duplicate") or 0)
             totals["deleted"] += int(result.get("deleted") or 0)
+            totals["rejected"] += int(result.get("rejected") or 0)
+            if result.get("rejection_warning"):
+                rejection_warnings.append(f"{aid}: {result['rejection_warning']}")
             if result.get("error"):
                 errors.append(f"{aid}: {result['error']}")
             _record_spam_folder_warning(aid, result.get("spam_folder_warning"))
+            _record_rejection_result(aid, result)
         out = {
             "error": "; ".join(errors) if errors else None,
             "imported": totals["imported"],
             "skipped_duplicate": totals["skipped_duplicate"],
             "deleted": totals["deleted"],
+            "rejected": totals["rejected"],
+            "rejection_warning": "; ".join(rejection_warnings) if rejection_warnings else None,
             "accounts": per,
         }
         return out
@@ -1713,7 +1848,7 @@ def api_status(request: Request) -> dict[str, Any]:
             configured = []
         for acct in configured:
             aid = str(acct.get("id") or DEFAULT_IMAP_ACCOUNT_ID)
-            mailbox = acct.get("mailbox", "INBOX")
+            mailbox = primary_mailbox_name(acct)
             if aid in by_id:
                 entry = dict(by_id[aid])
             else:
@@ -1725,6 +1860,9 @@ def api_status(request: Request) -> dict[str, Any]:
                     "uid_validity": row[1] if row else None,
                 }
             entry["spam_folder_warning"] = _spam_folder_warning_for(aid)
+            rejected_count, rejection_warning = _rejection_state_for(aid)
+            entry["rejected_count"] = rejected_count
+            entry["rejection_warning"] = rejection_warning
             accounts_out.append(entry)
         state.close()
         latest = None
@@ -1923,6 +2061,42 @@ _APP_JS = r"""
     }
     return e.message || 'request failed';
   }
+  var _rejectionWarnings = {};
+  function paintRejectionWarningsOnCards() {
+    var wrap = document.getElementById('imapAccounts');
+    if (!wrap) return;
+    var cards = wrap.querySelectorAll('[data-imap-idx]');
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      var idEl = card.querySelector('[data-f="id"]');
+      var id = idEl ? idEl.value.trim() : (card.getAttribute('data-imap-id') || '');
+      var warn = id ? (_rejectionWarnings[id] || '') : '';
+      var msg = card.querySelector('[data-rejection-warn]');
+      if (!warn) {
+        if (msg) msg.parentNode.removeChild(msg);
+        continue;
+      }
+      if (!msg) {
+        msg = document.createElement('p');
+        msg.className = 'imap-warn-msg';
+        msg.setAttribute('data-rejection-warn', '1');
+        var anchor = card.querySelector('[data-folder-defaults]');
+        if (anchor) anchor.parentNode.insertBefore(msg, anchor);
+        else card.appendChild(msg);
+      }
+      msg.textContent = warn;
+    }
+  }
+  function applyRejectionWarningsFromAccounts(accounts) {
+    if (!accounts || !accounts.length) return;
+    for (var i = 0; i < accounts.length; i++) {
+      var a = accounts[i];
+      var id = a.account_id || a.id;
+      if (!id) continue;
+      _rejectionWarnings[id] = a.rejection_warning || '';
+    }
+    paintRejectionWarningsOnCards();
+  }
   function setStickySpamFolderWarning(accountId, msg) {
     if (!accountId || !msg) return;
     _stickySpamFolderWarnings[accountId] = msg;
@@ -1954,6 +2128,8 @@ _APP_JS = r"""
       else if (_stickySpamFolderWarnings[id]) _spamFolderWarnings[id] = _stickySpamFolderWarnings[id];
       else delete _spamFolderWarnings[id];
     }
+    // Run results and /api/status both carry rejection state too.
+    applyRejectionWarningsFromAccounts(accounts);
     paintSpamFolderWarningsOnCards();
   }
   function paintSpamFolderWarningsOnCards() {
@@ -2061,11 +2237,28 @@ _APP_JS = r"""
     if (!el || !el.value) return null;
     return el.value === 'yes';
   }
+  function splitLabelText(s) {
+    var out = [];
+    String(s || '').split(',').forEach(function(p) { var t = p.trim(); if (t) out.push(t); });
+    return out;
+  }
+  function labelsControlsHtml(labels, attr) {
+    var on = labels != null;
+    return '<label><input type="checkbox" data-' + attr + '="labels_custom"' + (on ? ' checked' : '') + '> Custom Gmail labels (replaces the default)</label>' +
+      '<label>Labels <input data-' + attr + '="labels" type="text" value="' + esc((labels || []).join(', ')) + '" placeholder="e.g. Reviewed, Work"></label>';
+  }
+  // null = custom labels off (default behavior); otherwise the listed names (may be empty).
+  function labelsFromControls(scope, attr) {
+    var cb = scope.querySelector('[data-' + attr + '="labels_custom"]');
+    if (!cb || !cb.checked) return null;
+    var txt = scope.querySelector('[data-' + attr + '="labels"]');
+    return splitLabelText(txt ? txt.value : '');
+  }
   function policyFromScope(scope, junk) {
     var tris = scope.querySelectorAll('select[data-pol="tri"]');
     var nms = tris[0];
     var cal = tris[1];
-    return {
+    var out = {
       never_mark_spam: junk ? (nms && nms.value === 'yes') : readTri(nms),
       process_for_calendar: junk ? (cal ? cal.value === 'yes' : false) : readTri(cal),
       failed_mailbox: (function() {
@@ -2079,6 +2272,8 @@ _APP_JS = r"""
         return v || null;
       })()
     };
+    if (junk) out.labels = labelsFromControls(scope, 'pol');
+    return out;
   }
   function policyFields(pol, junk, mailboxPlaceholder) {
     pol = pol || {};
@@ -2086,8 +2281,12 @@ _APP_JS = r"""
     var html = '';
     html += '<label>Never mark spam ' + (junk ? junkBoolSelect(pol.never_mark_spam, true) : triSelect(pol.never_mark_spam)) + '</label>';
     html += '<label>Process for calendar ' + (junk ? junkBoolSelect(pol.process_for_calendar, false) : triSelect(pol.process_for_calendar)) + '</label>';
-    html += '<label>Failed folder <input data-pol="failed_mailbox" type="text" value="' + esc(pol.failed_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
-    html += '<label>Archive folder <input data-pol="archive_mailbox" type="text" value="' + esc(pol.archive_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
+    html += '<label data-delete-dep>Failed folder <input data-pol="failed_mailbox" type="text" value="' + esc(pol.failed_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
+    html += '<label data-delete-dep>Archive folder <input data-pol="archive_mailbox" type="text" value="' + esc(pol.archive_mailbox || '') + '" placeholder="' + esc(place) + '"></label>';
+    if (junk) {
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.25rem;">Off = junk mail gets the Gmail Spam label (default). On = apply only the labels listed. Listing SPAM keeps it marked as spam; without SPAM, never-mark-spam is forced on.</p>';
+      html += labelsControlsHtml(pol.labels, 'pol');
+    }
     return html;
   }
   function collectImapAccountsFromDom() {
@@ -2133,6 +2332,11 @@ _APP_JS = r"""
         process_for_calendar: prev.process_for_calendar == null ? null : prev.process_for_calendar,
         failed_mailbox: prev.failed_mailbox || null,
         archive_mailbox: prev.archive_mailbox || null,
+        labels: labelsFromControls(card, 'f'),
+        on_permanent_rejection: (function() {
+          var sel = card.querySelector('[data-f="on_permanent_rejection"]');
+          return sel && sel.value === 'stop' ? 'stop' : 'skip';
+        })(),
         folder_defaults: (function() {
           var el = card.querySelector('[data-folder-defaults]');
           return el ? policyFromScope(el, false) : (prev.folder_defaults || null);
@@ -2166,6 +2370,26 @@ _APP_JS = r"""
     }
     return out;
   }
+  // Archive and failed folders only run when "Delete from ISP after import" is on.
+  // While it is off they are hidden. Inputs stay in the DOM, so their values are kept on save.
+  function applyDeleteDependentFields(card) {
+    var cb = card.querySelector('[data-f="delete_after_import"]');
+    var on = !cb || cb.checked;
+    var deps = card.querySelectorAll('[data-delete-dep]');
+    for (var i = 0; i < deps.length; i++) deps[i].style.display = on ? '' : 'none';
+    var notes = card.querySelectorAll('[data-delete-note]');
+    for (var n = 0; n < notes.length; n++) notes[n].style.display = on ? 'none' : '';
+  }
+  function wireDeleteDependentFields(wrap) {
+    var cards = wrap.querySelectorAll('[data-imap-idx]');
+    for (var i = 0; i < cards.length; i++) {
+      (function(card) {
+        applyDeleteDependentFields(card);
+        var cb = card.querySelector('[data-f="delete_after_import"]');
+        if (cb) cb.onchange = function() { applyDeleteDependentFields(card); };
+      })(cards[i]);
+    }
+  }
   function renderImapAccounts(c) {
     var wrap = document.getElementById('imapAccounts');
     if (!wrap) return;
@@ -2197,8 +2421,12 @@ _APP_JS = r"""
       // Restore a.password when re-rendering after Add/Remove so typed credentials are not cleared.
       html += '<label>Password <input data-f="password" type="password" value="' + esc(a.password || '') + '" placeholder="' + (a.password_set ? 'Leave blank to keep current' : 'Required') + '" autocomplete="off"></label>';
       html += '<label>Mailbox <input data-f="mailbox" type="text" value="' + esc(a.mailbox || 'INBOX') + '"></label>';
+      html += labelsControlsHtml(a.labels, 'f');
+      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Off = INBOX and the ISP label (default). On = apply only the labels listed; leave empty for no labels. Matched like extra folder labels.</p>';
+      html += '<label>When Gmail permanently rejects a message <select data-f="on_permanent_rejection"><option value="skip"' + (a.on_permanent_rejection !== 'stop' ? ' selected' : '') + '>Skip it, leave it on the ISP, and continue (default)</option><option value="stop"' + (a.on_permanent_rejection === 'stop' ? ' selected' : '') + '>Stop this mailbox (previous behavior)</option></select></label>';
       html += '<label>Only fetch on or after <input data-f="since_date" type="date" value="' + esc(a.since_date || '') + '"></label>';
       html += '<label style="margin-top:0.5rem;"><input type="checkbox" data-f="delete_after_import"' + (a.delete_after_import !== false ? ' checked' : '') + '> Delete from ISP after import</label>';
+      html += '<p class="hint" data-delete-note style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Off = messages stay on the ISP after import. Archive and failed folders are not used, so they are hidden (their values are kept).</p>';
       html += '<label><input type="checkbox" data-f="never_mark_spam"' + (a.never_mark_spam !== false ? ' checked' : '') + '> Never mark imported mail as spam</label>';
       html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Applies to the primary mailbox. Other folders use the settings in the sections below.</p>';
       html += '<label><input type="checkbox" data-f="check_spam_folder"' + (a.check_spam_folder !== false ? ' checked' : '') + '> Also check ISP Junk/Spam folder</label>';
@@ -2207,6 +2435,9 @@ _APP_JS = r"""
       }
       html += '<label>Spam mailbox override <input data-f="spam_mailbox" type="text" value="' + esc(a.spam_mailbox || '') + '" placeholder="Auto-detect (leave blank)"' + (spamWarn ? ' style="border-color:#c00"' : '') + '></label>';
       html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Leave blank to auto-detect via IMAP SPECIAL-USE \\Junk or common names (Junk, Spam, …).</p>';
+      if (a.rejection_warning) {
+        html += '<p class="imap-warn-msg" data-rejection-warn="1">' + esc(a.rejection_warning) + '</p>';
+      }
       html += '<div data-folder-defaults style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
       html += '<strong>Folder defaults</strong>';
       html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0.5rem;">Used when an extra folder leaves a setting at Default. Default here means no override (null) so extras fall through to the account checkbox / built-in defaults. Primary never-mark-spam stays the checkbox above. Junk uses its own Yes/No below.</p>';
@@ -2215,7 +2446,7 @@ _APP_JS = r"""
       html += '<div data-spam-policy style="margin:0.75rem 0; padding:0.5rem; background:#fafafa; border-radius:4px;">';
       html += '<strong>Junk / spam folder</strong>';
       html += policyFields(a.spam_policy || { never_mark_spam: true, process_for_calendar: false }, true);
-      html += '<p class="hint" style="font-size:0.85rem; color:#666; margin:0.15rem 0 0;">Failed = where to put a message Gmail will not accept. Archive = where to move a message after a successful import instead of deleting it.</p>';
+      html += '<p class="hint" data-delete-dep style="font-size:0.85rem; color:#666; margin:0.15rem 0 0;">Failed = where to put a message Gmail will not accept. The folder is created the first time a message is rejected, if it is missing. If it cannot be created, the message stays on the ISP and is skipped. Archive = where to move a message after a successful import instead of deleting it.</p>';
       html += '</div>';
       html += '<div data-extra-folders style="margin:0.75rem 0;">';
       html += '<strong>Extra ISP folders</strong>';
@@ -2252,6 +2483,7 @@ _APP_JS = r"""
       html += '</div></div>';
     }
     wrap.innerHTML = html;
+    wireDeleteDependentFields(wrap);
     var delBtns = wrap.querySelectorAll('button[data-idel]');
     for (var d = 0; d < delBtns.length; d++) {
       delBtns[d].onclick = function(ev) {
@@ -2538,7 +2770,7 @@ _APP_JS = r"""
       if (r.status === 401) { location.href = '/login'; return; }
       return r.json();
     }).then(function(j) {
-      document.getElementById('status').textContent = 'Imported: ' + j.imported + ', Deleted: ' + j.deleted + '.';
+      document.getElementById('status').textContent = 'Imported: ' + j.imported + ', Deleted: ' + j.deleted + '.' + (j.rejected ? ' Gmail rejected ' + j.rejected + ' (left on the ISP).' : '');
       document.getElementById('status').className = 'status';
       applySpamFolderWarningsFromAccounts(j.accounts || (j.account_id ? [j] : []));
       loadStatus(); loadLogs();
@@ -2577,12 +2809,15 @@ _APP_JS = r"""
       if (r.status === 401) { location.href = '/'; return; }
       return r.json();
     }).then(function(j) {
+      // Messages Gmail permanently rejected were skipped (and left on the ISP) even
+      // when a later account failed, so report them either way.
+      var rejNote = j.rejected ? ' Gmail rejected ' + j.rejected + ' (left on the ISP; see the account warning below).' : '';
       if (j.error) {
-        msgEl.textContent = 'Error: ' + j.error;
+        msgEl.textContent = 'Error: ' + j.error + rejNote;
         msgEl.className = 'error';
       } else {
-        msgEl.textContent = 'Imported: ' + j.imported + ', Skipped (already in Gmail): ' + j.skipped_duplicate + ', Deleted from ISP: ' + j.deleted + '.';
-        msgEl.className = 'ok';
+        msgEl.textContent = 'Imported: ' + j.imported + ', Skipped (already in Gmail): ' + j.skipped_duplicate + ', Deleted from ISP: ' + j.deleted + '.' + rejNote;
+        msgEl.className = j.rejected ? 'status' : 'ok';
       }
       loadStatus();
       loadLogs();
@@ -2631,6 +2866,8 @@ _APP_JS = r"""
           process_for_calendar: a.process_for_calendar == null ? null : a.process_for_calendar,
           failed_mailbox: a.failed_mailbox || null,
           archive_mailbox: a.archive_mailbox || null,
+          labels: a.labels,
+          on_permanent_rejection: a.on_permanent_rejection,
           folder_defaults: a.folder_defaults || null,
           spam_policy: a.spam_policy || null,
           extra_folders: a.extra_folders || [],

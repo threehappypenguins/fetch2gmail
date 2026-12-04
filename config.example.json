@@ -12,6 +12,8 @@
       "never_mark_spam": true,
       "check_spam_folder": true,
       "spam_mailbox": null,
+      "labels": null,
+      "on_permanent_rejection": "skip",
       "process_for_calendar": false,
       "folder_defaults": {
         "never_mark_spam": null,
@@ -23,7 +25,8 @@
         "never_mark_spam": true,
         "process_for_calendar": false,
         "failed_mailbox": null,
-        "archive_mailbox": null
+        "archive_mailbox": null,
+        "labels": null
       },
       "extra_folders": [],
       "use_idle": true,

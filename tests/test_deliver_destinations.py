@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from googleapiclient.errors import HttpError
 
+from fetcher.gmail_client import SkipMessageError
 from fetcher.run import (
     _deliver_to_gmail_destinations,
     gmail_destination_identities,
@@ -600,3 +601,171 @@ def test_profile_failure_alias_does_not_reimport_after_success(tmp_path):
     assert third.all_already_had is True
     mock_import.assert_not_called()
     store.close()
+
+
+# --- explicit label names (primary/junk labels) ----------------------------------
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_empty_explicit_labels_add_no_system_labels(mock_find, mock_import):
+    """labels: [] is an explicit choice: no INBOX, no SPAM, no ISP label."""
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        explicit_label_names=[],
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == []
+    assert kwargs["explicit_labels"] is True
+    assert kwargs["deliver_as_spam"] is False
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_unset_explicit_labels_keep_isp_label_default(mock_find, mock_import):
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == ["LBL"]
+    assert kwargs["explicit_labels"] is False
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+@patch("fetcher.run._ensure_label", side_effect=lambda service, name, **kwargs: f"id:{name}")
+def test_junk_style_custom_labels_replace_spam_default(mock_ensure, mock_find, mock_import):
+    """Junk with spam_policy.labels: custom labels only, no SPAM add, no INBOX."""
+    result = _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        deliver_as_spam=False,
+        explicit_label_names=["Reviewed"],
+    )
+    assert result.all_succeeded is True
+    kwargs = mock_import.call_args.kwargs
+    assert kwargs["label_ids"] == ["id:Reviewed"]
+    assert "SPAM" not in kwargs["label_ids"]
+    assert kwargs["deliver_as_spam"] is False
+    assert kwargs["explicit_labels"] is True
+
+
+@patch("fetcher.run.import_message", return_value="gid-new")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+@patch("fetcher.run._ensure_label", side_effect=lambda service, name, **kwargs: f"id:{name}")
+def test_explicit_spam_label_is_applied_only_when_listed(mock_ensure, mock_find, mock_import):
+    _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx()],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=False,
+        mark_unread=True,
+        deliver_as_spam=False,
+        explicit_label_names=["SPAM", "Reviewed"],
+    )
+    label_ids = mock_import.call_args.kwargs["label_ids"]
+    assert "SPAM" in label_ids
+    assert "id:Reviewed" in label_ids
+    assert "INBOX" not in label_ids
+
+
+# --- partial deliveries stay distinguishable (and retryable) ------------------------
+
+
+def _deliver_two(**extra):
+    return _deliver_to_gmail_destinations(
+        gmail_contexts=[_ctx("gmail:a@example.com"), _ctx("gmail:b@example.com")],
+        raw=RAW,
+        uid=10,
+        account_id="isp1",
+        message_hash=HASH,
+        never_mark_spam=True,
+        mark_unread=True,
+        **extra,
+    )
+
+
+@patch("fetcher.run.import_message")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_later_destination_rejection_after_import_is_partial(mock_has, mock_import):
+    mock_import.side_effect = ["gid-a", _http(400)]
+    result = _deliver_two()
+    assert result.permanent_rejection is True
+    assert result.any_imported is True
+    assert result.destinations_ok == 1
+    assert result.partial_delivery is True
+
+
+@patch("fetcher.run.import_message", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822")
+def test_rejection_after_first_destination_already_had_it_is_partial(mock_has, mock_import):
+    """Later run: dest A is recognized as already delivered, dest B still rejects."""
+    mock_has.side_effect = ["gid-a", None]
+    result = _deliver_two()
+    assert result.any_imported is False  # nothing imported this run...
+    assert result.destinations_ok == 1  # ...but dest A has it
+    assert result.partial_delivery is True
+
+
+@patch("fetcher.run.import_message", side_effect=_http(400))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_rejection_by_first_destination_is_not_partial(mock_has, mock_import):
+    result = _deliver_two()
+    assert result.permanent_rejection is True
+    assert result.destinations_ok == 0
+    assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message")
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_transient_failure_after_import_is_not_flagged_permanent_partial(mock_has, mock_import):
+    mock_import.side_effect = ["gid-a", _http(503)]
+    result = _deliver_two()
+    assert result.destinations_ok == 1
+    assert result.permanent_rejection is False
+    assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message", side_effect=SkipMessageError("no From"))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822")
+def test_skip_error_after_destination_already_had_it_is_not_partial(mock_has, mock_import):
+    """
+    A missing From fails every destination identically, so a retry can never succeed.
+    It must stay a skip (not a retryable partial) even though dest A already has it.
+    """
+    mock_has.side_effect = ["gid-a", None]
+    result = _deliver_two()
+    assert result.destinations_ok == 1
+    assert result.skip_entire_message is True
+    assert result.permanent_rejection is True
+    assert result.partial_delivery is False
+
+
+@patch("fetcher.run.import_message", side_effect=SkipMessageError("no From"))
+@patch("fetcher.run.find_gmail_message_id_by_rfc822", return_value=None)
+def test_skip_error_is_raised_by_the_first_destination_so_none_accept_it(mock_has, mock_import):
+    result = _deliver_two()
+    assert result.destinations_ok == 0
+    assert result.skip_entire_message is True
+    assert mock_import.call_count == 1  # stops at the first destination

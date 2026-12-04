@@ -55,6 +55,17 @@ def quote_mailbox(mailbox: str, *, utf8: bool = False) -> str:
     return f'"{escaped}"'
 
 
+def _response_text(data: list | None) -> str:
+    """Flatten an imaplib response payload to text for error messages."""
+    parts: list[str] = []
+    for item in data or []:
+        if isinstance(item, bytes):
+            parts.append(item.decode("utf-8", errors="replace"))
+        elif item is not None:
+            parts.append(str(item))
+    return " ".join(parts).strip()
+
+
 def _extract_rfc822(parts: list | None) -> bytes:
     """Extract raw RFC822 message bytes from IMAP FETCH response parts."""
     if not parts:
@@ -299,6 +310,9 @@ class ImapImportSession:
         self._supports_uidplus: bool | None = None
         self._capability_blob: bytes | None = None
         self._utf8: bool = False
+        self._delimiter: str | None = None
+        self._delimiter_cached: bool = False
+        self._known_mailboxes: set[str] = set()
 
     def __enter__(self) -> "ImapImportSession":
         ssl_context = ssl.create_default_context() if self.use_ssl else None
@@ -326,6 +340,9 @@ class ImapImportSession:
         self._supports_uidplus = None
         self._capability_blob = None
         self._utf8 = False
+        self._delimiter = None
+        self._delimiter_cached = False
+        self._known_mailboxes = set()
         if conn is None:
             return
         try:
@@ -459,6 +476,81 @@ class ImapImportSession:
         if self._listed is None:
             self._listed = list_mailboxes(self._require_conn(), utf8=self._utf8)
         return mailbox_name_exists(self._listed, name)
+
+    def _hierarchy_delimiter(self) -> str | None:
+        """Server hierarchy delimiter from LIST "" "" (None when the server has none)."""
+        if self._delimiter_cached:
+            return self._delimiter
+        from .junk_folder import parse_imaplib_list_response
+
+        conn = self._require_conn()
+        _typ, data = conn.list('""', '""')
+        delimiter: str | None = None
+        for _flags, delim, _name in parse_imaplib_list_response(data, utf8=self._utf8):
+            if delim and delim != "NIL":
+                delimiter = delim
+                break
+        self._delimiter = delimiter
+        self._delimiter_cached = True
+        return delimiter
+
+    def _create_one(self, name: str) -> None:
+        """CREATE one mailbox name (already-exists counts as success); SUBSCRIBE best-effort."""
+        conn = self._require_conn()
+        wire = self._wire_mailbox(name)
+        typ, data = conn.create(wire)
+        self._listed = None
+        if typ != "OK":
+            detail = _response_text(data)
+            if "ALREADYEXISTS" not in detail.upper():
+                raise imaplib.IMAP4.error(
+                    f"CREATE {name!r} failed: {detail or typ}"
+                )
+        try:
+            sub_typ, _sub = conn.subscribe(wire)
+            if sub_typ != "OK":
+                logger.debug("SUBSCRIBE %r returned %s (ignored)", name, sub_typ)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("SUBSCRIBE %r failed (ignored): %s", name, e)
+
+    def create_mailbox(self, name: str) -> None:
+        """
+        CREATE an ISP folder (used for a failed folder on first rejection).
+
+        Creates missing parent levels first when the server uses a hierarchy
+        delimiter. Names are encoded like other mailbox commands (modified UTF-7
+        without UTF8=ACCEPT). Raises imaplib.IMAP4.error when the server refuses.
+        """
+        from .folder_policy import mailbox_identity
+
+        clean = mailbox_identity(name)
+        if not clean or clean == "INBOX":
+            raise ValueError(f"Refusing to create mailbox {name!r}")
+        delim = self._hierarchy_delimiter()
+        if delim and delim in name:
+            parts = name.split(delim)
+            for i in range(1, len(parts)):
+                parent = delim.join(parts[:i])
+                if parent and not self.mailbox_exists(parent):
+                    self._create_one(parent)
+        self._create_one(name)
+
+    def ensure_mailbox_exists(self, name: str) -> None:
+        """
+        Make sure an ISP folder exists, creating it only if missing.
+
+        Caches names known to exist for this session so repeated failures do not
+        re-LIST. Raises if the folder is missing and cannot be created.
+        """
+        from .folder_policy import mailbox_identity
+
+        key = mailbox_identity(name)
+        if key in self._known_mailboxes:
+            return
+        if not self.mailbox_exists(name):
+            self.create_mailbox(name)
+            logger.info("Created ISP folder %r for rejected mail", name)
+        self._known_mailboxes.add(key)
 
     def _capabilities(self) -> bytes:
         if self._capability_blob is not None:

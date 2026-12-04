@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,12 @@ from .config import (
 )
 from .folder_policy import (
     configured_move_destinations,
+    junk_never_mark_spam_forced,
     mailbox_identity,
     normalize_dest_mailbox,
+    on_permanent_rejection_mode,
     parse_extra_folders,
+    primary_mailbox_name,
     resolve_extra_folder_policy,
     resolve_junk_policy,
     resolve_primary_policy,
@@ -56,6 +60,10 @@ logger = logging.getLogger(__name__)
 
 # Gmail API user id
 USER_ID = "me"
+
+# Consecutive permanent rejections (skip mode, no usable failed folder) in one mailbox
+# before the run is treated as a systematic failure: undo the streak and stop.
+REJECTION_STREAK_LIMIT = 5
 
 SPAM_FOLDER_MISSING_MSG = (
     "No ISP junk/spam folder found. Enter the folder name in "
@@ -272,6 +280,8 @@ def _empty_result(
         "skipped_duplicate": 0,
         "deleted": 0,
         "spam_folder_warning": None,
+        "rejected": 0,
+        "rejection_warning": None,
     }
     if account_id is not None:
         out["account_id"] = account_id
@@ -287,6 +297,31 @@ class _DeliverResult:
     skip_entire_message: bool
     message_id_header: str | None
     permanent_rejection: bool = False
+    rejection_reason: str | None = None
+    # Destinations that hold the message after this call: imported now OR already
+    # there (Message-ID / state history). Lets callers tell a partial delivery from
+    # a message no destination accepted.
+    destinations_ok: int = 0
+
+    @property
+    def partial_delivery(self) -> bool:
+        """
+        A Gmail destination permanently rejected the message after another one
+        already has it. Skipping or quarantining it would strand the remaining
+        destinations, so callers must leave it retryable.
+
+        ``skip_entire_message`` (no From/Sender/Reply-To) is deliberately excluded even
+        when another destination already has the message. That defect is in the message
+        itself, so every destination fails the same way and a retry can never succeed;
+        treating it as partial would stall the mailbox forever on a message nobody can
+        fix. It is skipped (or quarantined) like any unimportable message instead.
+        """
+        return (
+            not self.all_succeeded
+            and self.permanent_rejection
+            and not self.skip_entire_message
+            and self.destinations_ok > 0
+        )
 
 
 def _label_ids_for_names(
@@ -387,6 +422,8 @@ def _deliver_to_gmail_destinations(
     all_already_had = True
     skip_entire_message = False
     permanent_rejection = False
+    rejection_reason: str | None = None
+    destinations_ok = 0
     use_explicit = (
         explicit_label_ids_by_dest is not None or explicit_label_names is not None
     )
@@ -535,6 +572,7 @@ def _deliver_to_gmail_destinations(
                         idx + 1,
                         account_id,
                     )
+                destinations_ok += 1
                 continue
 
             all_already_had = False
@@ -561,6 +599,7 @@ def _deliver_to_gmail_destinations(
                 process_for_calendar=process_for_calendar,
             )
             any_imported = True
+            destinations_ok += 1
             if first_gmail_id is None:
                 first_gmail_id = gmail_id
             if state is not None and message_hash:
@@ -588,11 +627,14 @@ def _deliver_to_gmail_destinations(
             )
             skip_entire_message = True
             permanent_rejection = True
+            rejection_reason = f"no usable From/Sender/Reply-To: {e}"
             all_succeeded = False
             break
         except Exception as e:
             # HTTP 400 from label list/create must not quarantine mail.
             permanent_rejection = import_attempted and is_permanent_gmail_rejection(e)
+            if permanent_rejection:
+                rejection_reason = f"Gmail rejected the message: {e}"
             logger.exception(
                 "Gmail import failed for uid=%s account %s [%s]: %s",
                 uid,
@@ -611,6 +653,8 @@ def _deliver_to_gmail_destinations(
         skip_entire_message=skip_entire_message,
         message_id_header=message_id_header,
         permanent_rejection=permanent_rejection,
+        rejection_reason=rejection_reason,
+        destinations_ok=destinations_ok,
     )
 
 
@@ -622,6 +666,41 @@ class _MailboxProcessResult:
     uid_validity: int = 0
     error: str | None = None
     fatal: bool = False  # True → stop the whole run (IMAP/Gmail hard failure)
+    rejected: int = 0  # permanently rejected this run and left on the ISP
+    rejection_warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _RejectionTally:
+    """Run-level rejection count and warning text across primary, extras and junk."""
+
+    count: int = 0
+    items: list[str] = field(default_factory=list)
+
+    def add(self, res: _MailboxProcessResult) -> None:
+        self.count += res.rejected
+        self.items.extend(res.rejection_warnings)
+
+    def warning_text(self) -> str | None:
+        if not self.items:
+            return None
+        shown = "; ".join(self.items[:10])
+        more = f" (+{len(self.items) - 10} more)" if len(self.items) > 10 else ""
+        return (
+            f"Gmail permanently rejected {self.count} message(s); they were left on "
+            f"the ISP and skipped: {shown}{more}. Fix the cause, then run "
+            "'fetch2gmail rejections clear' to retry."
+        )
+
+
+def _state_processing_lock(state: Any, account_id: str, *, dry_run: bool) -> Any:
+    """Acquire state.processing_lock(account_id) when state provides it (no-op for dry_run)."""
+    if dry_run:
+        return nullcontext()
+    lock_fn = getattr(state, "processing_lock", None)
+    if callable(lock_fn):
+        return lock_fn(account_id)
+    return nullcontext()
 
 
 def _process_mailbox(
@@ -645,6 +724,7 @@ def _process_mailbox(
     archive_mailbox: str | None = None,
     explicit_label_names: list[str] | None = None,
     label_cache: _GmailLabelCache | None = None,
+    on_permanent_rejection: str = "skip",
 ) -> tuple[_MailboxProcessResult, list[GmailContext]]:
     """
     Drain one IMAP mailbox into Gmail.
@@ -655,12 +735,6 @@ def _process_mailbox(
     """
     result = _MailboxProcessResult()
     imap.select_mailbox(mailbox)
-    prefix = log_prefix or ("Copy-all" if not only_new else "")
-    if label_cache is None:
-        label_cache = _GmailLabelCache()
-    explicit_label_ids_by_dest: list[list[str]] | None = None
-    label_pre_resolve_done = False
-
     try:
         result.uid_validity = imap.get_uid_validity()
     except Exception as e:
@@ -668,6 +742,66 @@ def _process_mailbox(
         result.error = str(e)
         result.fatal = True
         return result, gmail_contexts
+
+    # Hold the shared/per-account processing lock across reading the watermark,
+    # searching UIDs, and updating state so concurrent ``clear_rejections`` calls
+    # (including from the CLI in another process) cannot rewind a watermark and
+    # have an in-flight fetch overwrite that rewind.
+    with _state_processing_lock(state, account_id, dry_run=dry_run):
+        return _process_mailbox_locked(
+            result=result,
+            imap=imap,
+            mailbox=mailbox,
+            state=state,
+            account_id=account_id,
+            gmail_accounts=gmail_accounts,
+            config_dir=config_dir,
+            gmail_contexts=gmail_contexts,
+            delete_after_import=delete_after_import,
+            never_mark_spam=never_mark_spam,
+            since_date=since_date,
+            dry_run=dry_run,
+            only_new=only_new,
+            deliver_as_spam=deliver_as_spam,
+            log_prefix=log_prefix,
+            process_for_calendar=process_for_calendar,
+            failed_mailbox=failed_mailbox,
+            archive_mailbox=archive_mailbox,
+            explicit_label_names=explicit_label_names,
+            label_cache=label_cache,
+            on_permanent_rejection=on_permanent_rejection,
+        )
+
+
+def _process_mailbox_locked(
+    *,
+    result: _MailboxProcessResult,
+    imap: ImapImportSession,
+    mailbox: str,
+    state: StateStore,
+    account_id: str,
+    gmail_accounts: list[dict[str, Any]],
+    config_dir: Path,
+    gmail_contexts: list[GmailContext],
+    delete_after_import: bool,
+    never_mark_spam: bool,
+    since_date: Any,
+    dry_run: bool,
+    only_new: bool,
+    deliver_as_spam: bool,
+    log_prefix: str,
+    process_for_calendar: bool,
+    failed_mailbox: str | None,
+    archive_mailbox: str | None,
+    explicit_label_names: list[str] | None,
+    label_cache: _GmailLabelCache | None,
+    on_permanent_rejection: str,
+) -> tuple[_MailboxProcessResult, list[GmailContext]]:
+    prefix = log_prefix or ("Copy-all" if not only_new else "")
+    if label_cache is None:
+        label_cache = _GmailLabelCache()
+    explicit_label_ids_by_dest: list[list[str]] | None = None
+    label_pre_resolve_done = False
 
     last_uid = None
     if only_new:
@@ -692,7 +826,30 @@ def _process_mailbox(
             account_id,
         )
 
+    # UIDs Gmail permanently rejected on an earlier run (left on the ISP). Skipped
+    # without re-fetching, including after restarts, and never counted as imported.
+    rejected_uids = set(
+        state.rejected_uids(mailbox, result.uid_validity, account_id=account_id)
+    )
+    # Consecutive skip-mode rejections in this run, and the watermark to restore if
+    # that streak trips the systematic-failure guard.
+    streak_uids: list[int] = []
+    streak_base: int | None = last_uid
+
     for uid in uids:
+        if uid in rejected_uids:
+            logger.info(
+                "Skipping uid=%s mailbox=%s: previously rejected by Gmail and left on "
+                "the ISP (run 'fetch2gmail rejections clear' to retry) [%s]",
+                uid,
+                mailbox,
+                account_id,
+            )
+            if only_new and not dry_run:
+                state.set_last_processed_uid(
+                    mailbox, result.uid_validity, uid, account_id=account_id
+                )
+            continue
         try:
             msg = imap.fetch_uid(uid, result.uid_validity)
         except Exception as e:
@@ -793,10 +950,44 @@ def _process_mailbox(
             if delete_after_import
             else None
         )
+        # A partial delivery (one destination has the message, a later one rejected it)
+        # is neither skipped nor quarantined: either would strand the remaining
+        # destinations. It falls through to the incomplete-delivery stop below, so the
+        # UID is retried; destinations that already have it are recognized and skipped.
         if deliver.skip_entire_message or (
-            not deliver.all_succeeded and deliver.permanent_rejection
+            not deliver.all_succeeded
+            and deliver.permanent_rejection
+            and not deliver.partial_delivery
         ):
+            failed_ready = False
             if failed_dest:
+                try:
+                    # Lazy: the failed folder is created only on the first rejection.
+                    imap.ensure_mailbox_exists(failed_dest)
+                    failed_ready = True
+                except Exception as e:  # noqa: BLE001
+                    if on_permanent_rejection == "stop":
+                        result.error = (
+                            f"Could not create failed folder {failed_dest!r} "
+                            f"for uid={msg.uid}: {e}"
+                        )
+                        logger.warning(
+                            "Stopping mailbox=%s; could not create failed folder %r [%s]: %s",
+                            mailbox,
+                            failed_dest,
+                            account_id,
+                            e,
+                        )
+                        break
+                    logger.warning(
+                        "Could not create failed folder %r for uid=%s [%s]; leaving the "
+                        "message on the ISP and recording the rejection: %s",
+                        failed_dest,
+                        msg.uid,
+                        account_id,
+                        e,
+                    )
+            if failed_ready:
                 try:
                     imap.move_uid(msg.uid, failed_dest)
                     logger.info(
@@ -819,29 +1010,117 @@ def _process_mailbox(
                         e,
                     )
                     break
+                streak_uids.clear()
+                streak_base = msg.uid
                 state.set_last_processed_uid(
                     mailbox, result.uid_validity, msg.uid, account_id=account_id
                 )
                 continue
-            # No failed folder: leave the watermark alone so the same UID retries
-            # next cycle (SkipMessageError and HTTP 400 share this path).
-            result.error = (
-                f"Gmail rejected uid={msg.uid} "
-                f"(permanent; no failed folder configured)"
+
+            if on_permanent_rejection == "stop":
+                # 1.4.2 behavior: leave the watermark alone so the same UID retries
+                # next cycle (SkipMessageError and HTTP 400 share this path).
+                result.error = (
+                    f"Gmail rejected uid={msg.uid} "
+                    f"(permanent; no failed folder configured)"
+                )
+                logger.warning(
+                    "Stopping mailbox=%s after permanent rejection for uid=%s [%s]",
+                    mailbox,
+                    msg.uid,
+                    account_id,
+                )
+                break
+
+            reason = deliver.rejection_reason or "permanent Gmail rejection"
+            if len(streak_uids) + 1 >= REJECTION_STREAK_LIMIT:
+                # Systematic failure (bad label, account problem, or Gmail returning 400
+                # for everything): undo this streak and stop rather than skipping mail.
+                restore_to = (
+                    streak_base
+                    if streak_base is not None
+                    else max(0, streak_uids[0] - 1)
+                )
+                # One transaction: drop the streak's records and restore the watermark
+                # together, so an interruption cannot strand messages below the
+                # watermark with no rejection record.
+                state.undo_rejection_streak(
+                    mailbox,
+                    result.uid_validity,
+                    streak_uids,
+                    restore_to,
+                    account_id=account_id,
+                )
+                # Each streak UID appended exactly one warning, and this branch only runs
+                # with at least REJECTION_STREAK_LIMIT - 1 streak entries, so the streak's
+                # warnings are always the last len(streak_uids) items.
+                del result.rejection_warnings[-len(streak_uids):]
+                result.rejected -= len(streak_uids)
+                streak_list = ", ".join(str(u) for u in [*streak_uids, msg.uid])
+                result.error = (
+                    f"Stopped after {REJECTION_STREAK_LIMIT} consecutive permanent Gmail "
+                    f"rejections in mailbox={mailbox!r} (uids {streak_list}). These were "
+                    "not skipped and were left on the ISP. This usually means a Gmail "
+                    "label or account problem; fix it and run again, or set "
+                    "on_permanent_rejection to \"stop\" for the old blocking behavior."
+                )
+                logger.error(
+                    "Stopping mailbox=%s after %s consecutive permanent rejections "
+                    "(uids %s) [%s]; watermark restored to %s",
+                    mailbox,
+                    REJECTION_STREAK_LIMIT,
+                    streak_list,
+                    account_id,
+                    restore_to,
+                )
+                break
+
+            # Skip mode: remember the rejection so it is not retried (including after a
+            # restart), advance past it, leave the message on the ISP, and continue.
+            state.record_rejection(
+                mailbox,
+                result.uid_validity,
+                msg.uid,
+                message_hash=msg.message_hash,
+                reason=reason,
+                account_id=account_id,
+            )
+            state.set_last_processed_uid(
+                mailbox, result.uid_validity, msg.uid, account_id=account_id
+            )
+            streak_uids.append(msg.uid)
+            result.rejected += 1
+            result.rejection_warnings.append(
+                f"uid={msg.uid} in {mailbox!r} ({reason})"
             )
             logger.warning(
-                "Stopping mailbox=%s after permanent rejection for uid=%s [%s]",
-                mailbox,
+                "Gmail permanently rejected uid=%s mailbox=%s [%s] and no failed folder is "
+                "usable; message left on the ISP and skipped: %s",
                 msg.uid,
+                mailbox,
                 account_id,
+                reason,
             )
-            break
+            continue
+
+        # Any message that is not a skip-mode rejection ends the streak.
+        streak_uids.clear()
+        streak_base = msg.uid
 
         if not deliver.all_succeeded:
-            result.error = (
-                f"Incomplete Gmail delivery for uid={msg.uid} "
-                f"(one or more destinations failed)"
-            )
+            if deliver.partial_delivery:
+                result.error = (
+                    f"Incomplete Gmail delivery for uid={msg.uid}: "
+                    f"{deliver.destinations_ok} destination(s) have it, but another "
+                    f"permanently rejected it ({deliver.rejection_reason}). Left on the "
+                    "ISP and not skipped so the remaining destination can be retried; "
+                    "fix that destination and run again."
+                )
+            else:
+                result.error = (
+                    f"Incomplete Gmail delivery for uid={msg.uid} "
+                    f"(one or more destinations failed)"
+                )
             logger.warning(
                 "Stopping mailbox=%s after incomplete delivery for uid=%s [%s]",
                 mailbox,
@@ -1032,17 +1311,22 @@ def _drain_extra_and_junk(
     spam_mailbox_override: str | None,
     run_error: str | None,
     label_cache: _GmailLabelCache | None = None,
+    on_permanent_rejection: str = "skip",
+    rejection_tally: _RejectionTally | None = None,
 ) -> tuple[int, int, int, str | None, str | None, list[GmailContext]]:
     """Drain extra folders, then auto-detected junk if it was not already drained."""
     imported = 0
     skipped = 0
     deleted = 0
     warning: str | None = None
-    drained = {mailbox_identity(primary_mailbox)}
+    primary_key = mailbox_identity(primary_mailbox)
+    drained = {primary_key}
+    move_dest_keys: set[str] = set()
     # When moves are enabled, never drain configured archive/failed destinations
     # in the same fetch (messages just moved there must stay put).
     if delete_after_import:
         for dest in configured_move_destinations(imap_cfg):
+            move_dest_keys.add(mailbox_identity(dest))
             drained.add(mailbox_identity(dest))
     if label_cache is None:
         label_cache = _GmailLabelCache()
@@ -1056,11 +1340,16 @@ def _drain_extra_and_junk(
                     account_id,
                 )
                 continue
-            if mailbox_identity(extra.mailbox) in drained:
+            extra_key = mailbox_identity(extra.mailbox)
+            if extra_key in drained:
+                if extra_key in move_dest_keys:
+                    reason = "a failed/archive move destination (messages moved there stay put)"
+                else:
+                    reason = "already drained in this run"
                 logger.info(
-                    "Extra folder %r is already drained or a move destination [%s]; "
-                    "skipping",
+                    "Extra folder %r skipped: %s [%s]",
                     extra.mailbox,
+                    reason,
                     account_id,
                 )
                 continue
@@ -1106,10 +1395,13 @@ def _drain_extra_and_junk(
                 archive_mailbox=policy.archive_mailbox,
                 explicit_label_names=extra.labels,
                 label_cache=label_cache,
+                on_permanent_rejection=on_permanent_rejection,
             )
             imported += res.imported
             skipped += res.skipped_duplicate
             deleted += res.deleted
+            if rejection_tally is not None:
+                rejection_tally.add(res)
             drained.add(mailbox_identity(extra.mailbox))
             if res.error:
                 if res.fatal:
@@ -1154,19 +1446,55 @@ def _drain_extra_and_junk(
             logger.warning("%s [%s]", missing, account_id)
         else:
             junk_policy = resolve_junk_policy(imap_cfg)
+            junk_target = (
+                "Gmail Spam"
+                if junk_policy.labels is None
+                else ", ".join(junk_policy.labels) or "(no labels)"
+            )
+            if junk_never_mark_spam_forced(imap_cfg):
+                logger.info(
+                    "spam_policy.labels do not include SPAM; never_mark_spam is forced on "
+                    "for the junk folder [%s]",
+                    account_id,
+                )
             for junk in junk_folders:
                 if run_error:
                     break
-                if mailbox_identity(junk) in drained:
+                junk_key = mailbox_identity(junk)
+                if junk_key == primary_key:
+                    # Already drained with the primary mailbox settings this run.
+                    spam_cfg = imap_cfg.get("spam_policy")
+                    spam_cfg = spam_cfg if isinstance(spam_cfg, dict) else {}
+                    ignored = junk_policy.labels is not None or bool(
+                        spam_cfg.get("failed_mailbox") or spam_cfg.get("archive_mailbox")
+                    )
+                    if ignored:
+                        logger.warning(
+                            "ISP junk folder %r is the primary mailbox [%s]; it is drained "
+                            "once with the primary settings and spam_policy labels/move "
+                            "settings are ignored for it",
+                            junk,
+                            account_id,
+                        )
+                    else:
+                        logger.info(
+                            "ISP junk folder %r is the primary mailbox [%s]; drained once "
+                            "with primary settings, skipping junk pass",
+                            junk,
+                            account_id,
+                        )
+                    continue
+                if junk_key in drained:
+                    if junk_key in move_dest_keys:
+                        reason = "a failed/archive move destination (messages moved there stay put)"
+                    else:
+                        reason = "already drained in this run as an extra folder"
                     logger.info(
-                        "Junk folder %r already drained or a move destination [%s]; "
-                        "skipping",
-                        junk,
-                        account_id,
+                        "ISP junk folder %r skipped: %s [%s]", junk, reason, account_id
                     )
                     continue
                 logger.info(
-                    "Draining ISP junk folder %r → Gmail Spam [%s]", junk, account_id
+                    "Draining ISP junk folder %r → %s [%s]", junk, junk_target, account_id
                 )
                 spam_res, gmail_contexts = _process_mailbox(
                     imap=imap,
@@ -1181,16 +1509,21 @@ def _drain_extra_and_junk(
                     since_date=since_date,
                     dry_run=dry_run,
                     only_new=only_new,
-                    deliver_as_spam=True,
+                    # Unset labels keep the SPAM-only default; set labels replace it.
+                    deliver_as_spam=junk_policy.labels is None,
+                    explicit_label_names=junk_policy.labels,
                     log_prefix="Spam" if only_new else "Copy-all spam",
                     process_for_calendar=junk_policy.process_for_calendar,
                     failed_mailbox=junk_policy.failed_mailbox,
                     archive_mailbox=junk_policy.archive_mailbox,
                     label_cache=label_cache,
+                    on_permanent_rejection=on_permanent_rejection,
                 )
                 imported += spam_res.imported
                 skipped += spam_res.skipped_duplicate
                 deleted += spam_res.deleted
+                if rejection_tally is not None:
+                    rejection_tally.add(spam_res)
                 drained.add(mailbox_identity(junk))
                 if spam_res.error:
                     if spam_res.fatal:
@@ -1253,9 +1586,11 @@ def run_once(
     db_path = Path(raw_db_path)
     if not db_path.is_absolute():
         db_path = config_dir / db_path
-    mailbox = imap_cfg.get("mailbox", "INBOX")
+    mailbox = primary_mailbox_name(imap_cfg)
     delete_after_import = imap_cfg.get("delete_after_import", True)
     primary_policy = resolve_primary_policy(imap_cfg)
+    on_mode = on_permanent_rejection_mode(imap_cfg, warn=True)
+    rejection_tally = _RejectionTally()
     check_spam_folder = bool(imap_cfg.get("check_spam_folder", True))
     spam_mailbox_override = imap_cfg.get("spam_mailbox") or None
     if isinstance(spam_mailbox_override, str) and not spam_mailbox_override.strip():
@@ -1305,6 +1640,8 @@ def run_once(
                 dry_run=dry_run,
                 only_new=True,
                 deliver_as_spam=False,
+                explicit_label_names=primary_policy.labels,
+                on_permanent_rejection=on_mode,
                 process_for_calendar=primary_policy.process_for_calendar,
                 failed_mailbox=primary_policy.failed_mailbox,
                 archive_mailbox=primary_policy.archive_mailbox,
@@ -1314,6 +1651,7 @@ def run_once(
             skipped_duplicate += primary.skipped_duplicate
             deleted += primary.deleted
             uid_validity = primary.uid_validity
+            rejection_tally.add(primary)
             if primary.error:
                 run_error = primary.error
             if primary.fatal:
@@ -1325,6 +1663,8 @@ def run_once(
                     "deleted": deleted,
                     "account_id": acct_id,
                     "spam_folder_warning": None,
+                    "rejected": rejection_tally.count,
+                    "rejection_warning": rejection_tally.warning_text(),
                 }
 
             extra_i, extra_s, extra_d, run_error, spam_folder_warning, gmail_contexts = (
@@ -1341,6 +1681,8 @@ def run_once(
                     since_date=since_date,
                     dry_run=dry_run,
                     only_new=True,
+                    on_permanent_rejection=on_mode,
+                    rejection_tally=rejection_tally,
                     check_spam_folder=check_spam_folder,
                     spam_mailbox_override=spam_mailbox_override,
                     run_error=run_error,
@@ -1365,6 +1707,8 @@ def run_once(
         "last_fetch_time": last_fetch,
         "account_id": acct_id,
         "spam_folder_warning": spam_folder_warning,
+        "rejected": rejection_tally.count,
+        "rejection_warning": rejection_tally.warning_text(),
     }
 
 
@@ -1408,8 +1752,10 @@ def run_copy_all(
     db_path = Path(raw_db_path)
     if not db_path.is_absolute():
         db_path = config_dir / db_path
-    mailbox = imap_cfg.get("mailbox", "INBOX")
+    mailbox = primary_mailbox_name(imap_cfg)
     primary_policy = resolve_primary_policy(imap_cfg)
+    on_mode = on_permanent_rejection_mode(imap_cfg, warn=True)
+    rejection_tally = _RejectionTally()
     check_spam_folder = bool(imap_cfg.get("check_spam_folder", True))
     spam_mailbox_override = imap_cfg.get("spam_mailbox") or None
     if isinstance(spam_mailbox_override, str) and not spam_mailbox_override.strip():
@@ -1460,6 +1806,8 @@ def run_copy_all(
                 only_new=False,
                 deliver_as_spam=False,
                 log_prefix="Copy-all",
+                explicit_label_names=primary_policy.labels,
+                on_permanent_rejection=on_mode,
                 process_for_calendar=primary_policy.process_for_calendar,
                 failed_mailbox=primary_policy.failed_mailbox,
                 archive_mailbox=primary_policy.archive_mailbox,
@@ -1469,6 +1817,7 @@ def run_copy_all(
             skipped_duplicate += primary.skipped_duplicate
             deleted += primary.deleted
             uid_validity = primary.uid_validity
+            rejection_tally.add(primary)
             if primary.error:
                 run_error = primary.error
             if primary.fatal:
@@ -1480,6 +1829,8 @@ def run_copy_all(
                     "deleted": deleted,
                     "account_id": acct_id,
                     "spam_folder_warning": None,
+                    "rejected": rejection_tally.count,
+                    "rejection_warning": rejection_tally.warning_text(),
                 }
 
             extra_i, extra_s, extra_d, run_error, spam_folder_warning, gmail_contexts = (
@@ -1496,6 +1847,8 @@ def run_copy_all(
                     since_date=since_date,
                     dry_run=dry_run,
                     only_new=False,
+                    on_permanent_rejection=on_mode,
+                    rejection_tally=rejection_tally,
                     check_spam_folder=check_spam_folder,
                     spam_mailbox_override=spam_mailbox_override,
                     run_error=run_error,
@@ -1520,6 +1873,8 @@ def run_copy_all(
         "last_fetch_time": last_fetch,
         "account_id": acct_id,
         "spam_folder_warning": spam_folder_warning,
+        "rejected": rejection_tally.count,
+        "rejection_warning": rejection_tally.warning_text(),
     }
 
 
@@ -1537,9 +1892,10 @@ def run_all_accounts(
     if not accounts:
         return _empty_result(error="No IMAP account configured")
 
-    totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0}
+    totals = {"imported": 0, "skipped_duplicate": 0, "deleted": 0, "rejected": 0}
     per_account: list[dict[str, Any]] = []
     errors: list[str] = []
+    rejection_warnings: list[str] = []
     last_fetch_time: str | None = None
 
     for acct in accounts:
@@ -1549,6 +1905,9 @@ def run_all_accounts(
         totals["imported"] += int(result.get("imported") or 0)
         totals["skipped_duplicate"] += int(result.get("skipped_duplicate") or 0)
         totals["deleted"] += int(result.get("deleted") or 0)
+        totals["rejected"] += int(result.get("rejected") or 0)
+        if result.get("rejection_warning"):
+            rejection_warnings.append(f"{aid}: {result['rejection_warning']}")
         if result.get("last_fetch_time"):
             last_fetch_time = str(result["last_fetch_time"])
         if result.get("error"):
@@ -1559,6 +1918,8 @@ def run_all_accounts(
         "imported": totals["imported"],
         "skipped_duplicate": totals["skipped_duplicate"],
         "deleted": totals["deleted"],
+        "rejected": totals["rejected"],
+        "rejection_warning": "; ".join(rejection_warnings) if rejection_warnings else None,
         "last_fetch_time": last_fetch_time,
         "accounts": per_account,
     }

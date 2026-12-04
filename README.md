@@ -182,9 +182,37 @@ Your Google OAuth client must use **Web application** (not Desktop) and have the
 
 Google does not allow redirect URIs that use an IP address. That is why the token must be obtained on a machine where the app can use localhost (Use case 1 steps 1–4 on a PC; Use case 2 on the same machine).
 
+### Primary mailbox
+
+`imap_accounts[].mailbox` (default `INBOX`) is the ISP folder the primary pass polls and IDLE watches. Any folder name works, for example `Work`.
+
+- A blank value falls back to `INBOX`. A non-empty name is used exactly as written (spaces and letter case are kept), because it is part of the watermark key in `state.db`.
+- Watermarks are keyed by account, mailbox name, and `UIDVALIDITY`. Changing the primary mailbox does not touch the old folder's watermark. The new folder starts from its own state (it is subject to `since_date`, like a new `INBOX`), and messages already in Gmail are not imported twice.
+- When you save a **changed** primary mailbox that is not `INBOX`, the web UI checks that it exists on the server. Saves that leave the mailbox alone do not re-check it.
+- If the primary mailbox is the same folder as the junk folder, it is drained once with the primary settings. The junk pass is skipped for it and logs why. Junk-only settings (`spam_policy.labels`, junk move folders) are ignored for that folder, and a warning is logged when they were set.
+
+### Custom Gmail labels
+
+Two optional lists control the labels applied to imported mail:
+
+- `imap_accounts[].labels`: labels for the primary mailbox.
+- `imap_accounts[].spam_policy.labels`: labels for the junk folder.
+
+```json
+"labels": ["Work", "Clients"]
+```
+
+- **Unset or `null`** (the default, and what 1.4.2 configs have): unchanged behavior. Primary messages get `INBOX` and the account ISP label. Junk messages get `SPAM`.
+- **A list**: the labels are applied exactly as listed, and no automatic `INBOX` (primary) or `SPAM` (junk) is added. `[]` means no labels at all. Explicit labels win over `use_label` and `label` for the primary mailbox.
+- Names are matched the same way as `extra_folders[].labels`: `INBOX`, `SENT`, `SPAM`, and similar built-in names match case-insensitively. Other names are user labels and are created if missing.
+- **Junk and `SPAM`:** if junk labels do not include `SPAM`, `never_mark_spam` is forced on for the junk folder. This keeps Gmail's spam classifier from overriding the labels you chose. Listing `SPAM` keeps the account's `never_mark_spam` setting.
+- The read/unread state still comes from the ISP read flag, whatever labels are set.
+
+In the web UI, tick **Custom Gmail labels** and enter a comma-separated list. Leaving the box unticked saves `null`. Ticked with an empty list saves `[]`.
+
 ### ISP Junk / Spam folder
 
-By default each fetch also drains the ISP junk folder into **Gmail Spam** (`check_spam_folder`, default `true`). The folder is auto-detected (`SPECIAL-USE \Junk`, then common names like `Junk` / `Spam` / `Bulk`). Set `spam_mailbox` to force a name, or set `check_spam_folder` to `false` to disable. Primary-mailbox `never_mark_spam` does not apply to this path.
+By default each fetch also drains the ISP junk folder into **Gmail Spam** (`check_spam_folder`, default `true`). The folder is auto-detected (`SPECIAL-USE \Junk`, then common names like `Junk` / `Spam` / `Bulk`). Set `spam_mailbox` to force a name, or set `check_spam_folder` to `false` to disable. Primary-mailbox `never_mark_spam` does not apply to this path. Custom junk labels are set with `spam_policy.labels` (see [Custom Gmail labels](#custom-gmail-labels)).
 
 ### Extra ISP folders
 
@@ -192,10 +220,57 @@ By default each fetch also drains the ISP junk folder into **Gmail Spam** (`chec
 
 `folder_defaults` supplies never-mark-spam, process-for-calendar, a failed folder, and an archive folder when a folder leaves those blank. The account `never_mark_spam` checkbox still applies to the primary mailbox. `process_for_calendar` is off (No) by default for the primary mailbox and extra folders; leaving it blank/`null` means No. Set `true` on the account (primary), in `folder_defaults`, or on an individual extra folder to turn it on. Precedence is: per-folder (or account-level for the primary) value, then `folder_defaults`, then No. `spam_policy` covers the auto-detected junk folder (defaults: never mark spam on, process for calendar off). Failed and archive names on junk fall through to `folder_defaults` when blank.
 
-- **Failed folder:** a message Gmail permanently rejects (HTTP 400, or no From/Sender/Reply-To) is moved there and is not retried. Transient errors stay in place and retry later. With no failed folder, a permanent rejection stops that folder and retries the same message next cycle.
-- **Archive folder:** after a successful import the message is moved there instead of being deleted. With no archive folder, `delete_after_import` is unchanged.
+- **Failed folder:** where a message Gmail permanently rejects (HTTP 400, or no From/Sender/Reply-To) is moved. The folder is created the first time it is needed, if it does not exist. If it is missing or cannot be created, the message stays on the ISP and is skipped (see [Permanent Gmail rejections](#permanent-gmail-rejections)). Transient errors stay in place and retry later.
+- **Archive folder:** after a successful import the message is moved there instead of being deleted. With no archive folder, `delete_after_import` is unchanged. Archive folders are never created automatically; they must already exist, and they are checked when you save.
 
 When junk checking or extra folders are set, IDLE’s scheduled wake is `min(idle_refresh_minutes, poll_interval_minutes)`.
+
+### Permanent Gmail rejections
+
+Gmail sometimes refuses a single message for good (HTTP 400, or no usable From/Sender/Reply-To). Transient errors (such as a 5xx or a dropped connection) are different: they stop the mailbox and are retried on the next cycle, as before.
+
+**Default (`on_permanent_rejection: "skip"`, new in 1.5.0):**
+
+1. If a failed folder is configured, the message is moved there, as in earlier versions. The folder is created if it is missing.
+2. If there is no failed folder, or it cannot be created, the message **stays on the ISP**, is recorded in the `rejected_messages` table of `state.db`, and the watermark moves past it. Later messages in the same mailbox still import.
+3. A recorded message is never fetched or retried again, including after a restart, until you clear it.
+4. Each run reports `rejected` (the count) and `rejection_warning` (text for the UI and logs). A rejection is not counted as imported, and it does not make `error` non-empty.
+
+**Systematic-failure guard:** if 5 permanent rejections happen in a row in one mailbox during a run (for example a bad label name or a broken account), those 5 are not kept. Their records are removed, the watermark goes back to where it was before the streak, the run sets `error`, and the mailbox stops. Fix the cause, then run again. Any successfully imported message between rejections resets the count.
+
+**Old blocking behavior (`on_permanent_rejection: "stop"`):** this matches 1.4.2 exactly. A permanent rejection with no usable failed folder sets an error, leaves the watermark alone, and stops the mailbox so the same message is retried next cycle.
+
+```json
+"on_permanent_rejection": "stop"
+```
+
+**Clearing rejections** so the next run retries them:
+
+```bash
+fetch2gmail rejections list
+fetch2gmail rejections clear --all
+fetch2gmail rejections clear --account-id default --mailbox INBOX --uid 4212
+```
+
+`clear` removes matching records and moves each affected watermark back to just below the lowest cleared UID. Messages in that range that were already imported are skipped as duplicates, so nothing is imported twice. Add `--no-rewind` to skip the watermark change. `clear` refuses to run without a filter, so you must pass `--all`, or any of `--account-id`, `--mailbox`, `--uid`. `--all` clears everything, so it cannot be combined with the narrower filters.
+
+With plain SQL (for example, if the CLI is not available), stop `fetch2gmail` first so an in-flight fetch cannot overwrite the watermark, then delete the records and lower the watermark:
+
+```sql
+-- what is recorded
+SELECT account_id, mailbox, uid_validity, uid, reason, created_at FROM rejected_messages;
+
+-- retry UIDs >= 4212 in INBOX (uid_validity 12345): remove records and move the watermark back
+DELETE FROM rejected_messages
+  WHERE account_id = 'default' AND mailbox = 'INBOX' AND uid_validity = 12345 AND uid >= 4212;
+UPDATE uid_state SET last_processed_uid = 4211
+  WHERE account_id = 'default' AND mailbox = 'INBOX' AND uid_validity = 12345
+    AND last_processed_uid >= 4212;
+```
+
+Without the watermark change, the next run only sees UIDs above the current watermark, so the cleared messages would not be retried.
+
+The web UI shows the latest run's rejected count and warning on the account card, and the dashboard fetch message includes the count.
 
 ### IMAP IDLE and poll interval
 
@@ -309,6 +384,8 @@ You’ll see messages like "Poller: next fetch in Xs", "Poller: running fetch no
 | `fetch2gmail serve` | Run the web UI. By default uses the **current directory** for config, credentials, and token; use `--port` and `--host` as needed. See below. |
 | `fetch2gmail run` | Run one fetch cycle. |
 | `fetch2gmail run --dry-run` | Connect to ISP and show what would be imported; no Gmail import, no delete. |
+| `fetch2gmail rejections list [--account-id ID] [--mailbox NAME]` | Show messages Gmail permanently rejected (they stay on the ISP and are skipped). |
+| `fetch2gmail rejections clear --all` | Forget rejections so the next run retries them. Use `--account-id`, `--mailbox`, and/or `--uid` instead of `--all` to clear a subset (they cannot be combined with `--all`). Also accepts `--no-rewind`. |
 
 **`fetch2gmail serve` — defaults and options**
 
@@ -321,6 +398,8 @@ You’ll see messages like "Poller: next fetch in Xs", "Poller: running fetch no
 ### Updating
 
 To check your installed version: **`fetch2gmail --version`**.
+
+**Upgrading to 1.5.0:** the only default behavior change is for permanent Gmail rejections. Before, a rejected message with no usable failed folder blocked its mailbox. Now it is skipped, recorded, and reported (see [Permanent Gmail rejections](#permanent-gmail-rejections)). To keep the old blocking behavior, set `"on_permanent_rejection": "stop"` on that IMAP account. Existing `config.json` and `state.db` files keep working; the new keys are optional and the new `rejected_messages` table is added automatically.
 
 If you installed with **pipx**, upgrade to the latest release with:
 

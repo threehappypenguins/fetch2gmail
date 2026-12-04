@@ -477,7 +477,7 @@ def test_copy_all_stops_on_empty_import_even_if_gmail_id_present():
     state.set_last_processed_uid.assert_not_called()
 
 
-def test_copy_only_does_not_move_permanent_rejection_to_failed():
+def test_copy_only_permanent_rejection_is_skipped_and_recorded_by_default():
     msg = FetchedMessage.from_raw(uid=9, uid_validity=4, raw=RAW)
     imap = MagicMock()
     imap.get_uid_validity.return_value = 4
@@ -509,9 +509,52 @@ def test_copy_only_does_not_move_permanent_rejection_to_failed():
             only_new=False,
             failed_mailbox="Failed",
         )
+    # Copy-only never moves: the rejection is persisted and the run continues.
+    assert result.error is None
+    assert result.rejected == 1
+    imap.move_uid.assert_not_called()
+    imap.delete_uid.assert_not_called()
+    imap.ensure_mailbox_exists.assert_not_called()
+    state.record_rejection.assert_called_once()
+
+
+def test_copy_only_permanent_rejection_blocks_in_stop_mode():
+    msg = FetchedMessage.from_raw(uid=9, uid_validity=4, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 4
+    imap.search_uids.return_value = [9]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    rejected = _DeliverResult(
+        first_gmail_id=None,
+        all_succeeded=False,
+        any_imported=False,
+        all_already_had=False,
+        skip_entire_message=False,
+        message_id_header="<m@x>",
+        permanent_rejection=True,
+    )
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=rejected):
+        result, _ctx = _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=False,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=False,
+            failed_mailbox="Failed",
+            on_permanent_rejection="stop",
+        )
     assert result.error is not None
     assert "permanent" in result.error
     imap.move_uid.assert_not_called()
+    state.record_rejection.assert_not_called()
     state.set_last_processed_uid.assert_not_called()
 
 
@@ -553,7 +596,7 @@ def test_permanent_rejection_moves_to_failed_and_advances_uid():
     state.set_last_processed_uid.assert_called_once()
 
 
-def test_skip_entire_message_without_failed_folder_does_not_advance_uid():
+def test_skip_entire_message_without_failed_folder_blocks_in_stop_mode():
     msg = FetchedMessage.from_raw(uid=11, uid_validity=5, raw=RAW)
     imap = MagicMock()
     imap.get_uid_validity.return_value = 5
@@ -585,11 +628,55 @@ def test_skip_entire_message_without_failed_folder_does_not_advance_uid():
             dry_run=False,
             only_new=True,
             failed_mailbox=None,
+            on_permanent_rejection="stop",
         )
     assert result.error is not None
     assert "no failed folder configured" in result.error
     imap.move_uid.assert_not_called()
     state.set_last_processed_uid.assert_not_called()
+
+
+def test_skip_entire_message_without_failed_folder_is_skipped_by_default():
+    msg = FetchedMessage.from_raw(uid=11, uid_validity=5, raw=RAW)
+    imap = MagicMock()
+    imap.get_uid_validity.return_value = 5
+    imap.search_uids.return_value = [11]
+    imap.fetch_uid.return_value = msg
+    state = MagicMock()
+    state.get_last_processed_uid.return_value = None
+    skipped = _DeliverResult(
+        first_gmail_id=None,
+        all_succeeded=False,
+        any_imported=False,
+        all_already_had=False,
+        skip_entire_message=True,
+        message_id_header="<m@x>",
+        permanent_rejection=True,
+        rejection_reason="no usable From/Sender/Reply-To",
+    )
+    with patch("fetcher.run._deliver_to_gmail_destinations", return_value=skipped):
+        result, _ctx = _process_mailbox(
+            imap=imap,
+            mailbox="INBOX",
+            state=state,
+            account_id="isp1",
+            gmail_accounts=[],
+            config_dir=tmp_unused(),
+            gmail_contexts=[(MagicMock(), None, "INBOX", "UNREAD", "SPAM", ["k"])],
+            delete_after_import=True,
+            never_mark_spam=True,
+            since_date=None,
+            dry_run=False,
+            only_new=True,
+            failed_mailbox=None,
+        )
+    assert result.error is None
+    assert result.rejected == 1
+    assert result.imported == 0
+    imap.move_uid.assert_not_called()
+    state.record_rejection.assert_called_once()
+    assert state.record_rejection.call_args.kwargs["reason"] == "no usable From/Sender/Reply-To"
+    state.set_last_processed_uid.assert_called_once()
 
 
 def test_transient_failure_does_not_move():
@@ -841,3 +928,30 @@ def test_delete_uid_without_uidplus_preflight_then_expunge():
     assert kinds == ["SEARCH", "STORE", "SEARCH"]
     assert conn.uid.call_args_list[1].args[1:] == ("8", "+FLAGS", "\\Deleted")
     conn.expunge.assert_called_once()
+
+
+def test_whitespace_primary_and_extra_with_same_wire_name_drain_once(tmp_path):
+    """Primary ' Work ' and extra 'Work' are one server mailbox; do not drain it twice."""
+    cfg = _write_cfg(
+        tmp_path,
+        _account(
+            mailbox=" Work ",
+            extra_folders=[{"mailbox": "Work", "labels": ["Work"]}],
+            check_spam_folder=False,
+        ),
+    )
+    mock_imap = MagicMock()
+    mock_imap.get_uid_validity.return_value = 1
+    mock_imap.search_uids.return_value = []
+    mock_imap.__enter__.return_value = mock_imap
+    mock_imap.__exit__.return_value = False
+    with (
+        patch("fetcher.run.ImapImportSession", return_value=mock_imap),
+        patch("fetcher.run._deliver_to_gmail_destinations", return_value=_ok_deliver()),
+    ):
+        result = run_once(config_path=str(cfg), account_id="isp1")
+    assert result["error"] is None
+    # The primary's exact configured name is what the session is given (and keys state);
+    # the extra is recognized as the same mailbox and skipped.
+    assert mock_imap.select_mailbox.call_count == 1
+    mock_imap.select_mailbox.assert_called_with(" Work ")
